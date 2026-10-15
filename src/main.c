@@ -1141,6 +1141,23 @@ static void run_sender(void)
 
 #if NODE_ROLE == ROLE_RECEIVER
 
+/* =========================================================
+ * Message Processing
+ * ========================================================= */
+
+static void process_probe(const struct oz_packet *message)
+{
+    LOG_INF("probe processed");
+}
+
+static void process_message(const struct oz_packet *message)
+{
+    /* Byte 3 is the message type. 1 = Probe */
+    if (message->message_type == 1) {
+        process_probe(message);
+    }
+}
+
 
 static void run_receiver(void)
 {
@@ -1200,30 +1217,39 @@ static void run_receiver(void)
 		 * Application destination validation
 		 * -------------------------------------------------*/ 
 
-		if (packet.destination_id != RECEIVER_ADDR) {
+		/* -------------------------------------------------
+         * Application destination validation
+         * -------------------------------------------------*/ 
+        
+        /* Check if it's addressed to us (RECEIVER_ADDR) or is a broadcast (0xFFFF) */
+        if (packet.destination_id != RECEIVER_ADDR && packet.destination_id != 0xFFFF) {
+             LOG_INF(
+                "Packet ignored: destination=0x%04X, expected=0x%04X or 0xFFFF",
+                packet.destination_id, RECEIVER_ADDR);
 
-   			 LOG_INF(
-        		"Packet ignored: destination=0x%04X, expected=0x%04X",
-        		packet.destination_id,RECEIVER_ADDR );
+             continue;
+        }
 
-   				 continue;
-		}
+        LOG_INF(
+            "MAC source = 0x%04X",
+            frame.mac_source
+        );
 
-		LOG_INF(
-			"MAC source = 0x%04X",
-			frame.mac_source
-		);
+        if (frame.rssi_dbm == IEEE802154_MAC_RSSI_DBM_UNDEFINED) {
+            LOG_INF("RSSI       = unavailable");
+        } else {
+            LOG_INF("RSSI       = %d dBm", (int)frame.rssi_dbm);
+        }
 
-		if (frame.rssi_dbm == IEEE802154_MAC_RSSI_DBM_UNDEFINED) {
-			LOG_INF(
-				"RSSI       = unavailable"
-			);
-		} else {
-			LOG_INF(
-				"RSSI       = %d dBm",
-				(int)frame.rssi_dbm
-			);
-		}
+        print_packet(
+            "RECEIVER RX",
+            &packet
+        );
+
+        /* Process the message if it's addressed to this node */
+        if (packet.destination_id == RECEIVER_ADDR || packet.destination_id == 0xFFFF) {
+             process_message(&packet);
+        }
 		
 
 		print_packet(
