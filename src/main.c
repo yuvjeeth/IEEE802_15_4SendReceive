@@ -3,15 +3,10 @@
  *
  * IEEE 802.15.4 fixed-channel point-to-point experiment
  *
- * One source file supports:
- *
- *      ROLE_SENDER
- *      ROLE_RECEIVER
- *
  * Topology:
  *
- *      Sender                         Receiver
- *      0x0001   ------------------->  0x0003
+ *      Node A                         Node B
+ *      0x0002   <------------------>  0x0003
  *
  * Channel : 15
  * PAN ID  : 0x1234
@@ -54,20 +49,6 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * USER CONFIGURATION
  * ========================================================= */
 
-#define ROLE_SENDER       1
-#define ROLE_RECEIVER     2
-
-
-/*
- * Change ONLY this line for each board:
- *
- * ROLE_SENDER
- * ROLE_RECEIVER
- */
-
-#define NODE_ROLE         ROLE_RECEIVER
-
-
 /* =========================================================
  * IEEE 802.15.4 configuration
  * ========================================================= */
@@ -77,7 +58,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 /* Select the requested radio transmit power in dBm.
  * Common nRF52840 settings are:
- *  8, 7, 6, 5, 4, 3, 2, 0,
+ *  8, 7, 6, 5, 4, 3, 2, 0, 
  * -4, -8, -12, -16, -20, -40
  */
 #define IEEE802154_TX_POWER_DBM   0
@@ -87,8 +68,21 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * Short addresses
  * ========================================================= */
 
-#define SENDER_ADDR              0x0002
-#define RECEIVER_ADDR            0x0003
+#define NODE_A_ADDR              0x0002
+#define NODE_B_ADDR              0x0003
+
+/* Set LOCAL_SHORT_ADDR differently for each physical node. */
+#ifndef LOCAL_SHORT_ADDR
+#define LOCAL_SHORT_ADDR         NODE_B_ADDR
+#endif
+
+#if LOCAL_SHORT_ADDR == NODE_A_ADDR
+#define PEER_SHORT_ADDR          NODE_B_ADDR
+#elif LOCAL_SHORT_ADDR == NODE_B_ADDR
+#define PEER_SHORT_ADDR          NODE_A_ADDR
+#else
+#error "LOCAL_SHORT_ADDR must be NODE_A_ADDR or NODE_B_ADDR"
+#endif
 
 
 /* =========================================================
@@ -102,6 +96,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 #define RX_QUEUE_DEPTH           4
 #define RX_WAIT_TIMEOUT_SECONDS  5
+#define TX_THREAD_STACK_SIZE     2048
 
 /* =========================================================
  * Application payload
@@ -140,25 +135,6 @@ struct oz_packet {
 
 
 /* =========================================================
- * Role-specific local address
- * ========================================================= */
-
-#if NODE_ROLE == ROLE_SENDER
-
-#define LOCAL_SHORT_ADDR     SENDER_ADDR
-
-#elif NODE_ROLE == ROLE_RECEIVER
-
-#define LOCAL_SHORT_ADDR     RECEIVER_ADDR
-
-#else
-
-#error "Invalid NODE_ROLE"
-
-#endif
-
-
-/* =========================================================
  * Globals
  * ========================================================= */
 
@@ -166,7 +142,6 @@ static struct net_if *iface;
 
 static int packet_socket = -1;
 
-#if NODE_ROLE == ROLE_RECEIVER
 static struct net_context *receive_context;
 
 struct received_frame {
@@ -180,35 +155,11 @@ K_MSGQ_DEFINE(receive_queue,
 	      sizeof(struct received_frame),
 	      RX_QUEUE_DEPTH,
 	      4);
-#endif
 
-
-/*
- * Used by sender only.
- */
 static uint16_t tx_sequence = 1;
 
-
-/* =========================================================
- * Role name
- * ========================================================= */
-
-static const char *role_name(void)
-{
-#if NODE_ROLE == ROLE_SENDER
-
-	return "SENDER";
-
-#elif NODE_ROLE == ROLE_RECEIVER
-
-	return "RECEIVER";
-
-#else
-
-	return "UNKNOWN";
-
-#endif
-}
+K_THREAD_STACK_DEFINE(tx_thread_stack, TX_THREAD_STACK_SIZE);
+static struct k_thread tx_thread;
 
 
 /* =========================================================
@@ -882,7 +833,6 @@ printk("\n");
 }
 
 
-#if NODE_ROLE == ROLE_RECEIVER
 /* =========================================================
  * Packet-aware receiver
  *
@@ -1020,16 +970,13 @@ static int create_receive_context(void)
 	LOG_INF("Packet-aware receiver context created");
 	return 0;
 }
-#endif
 
 
 /* =========================================================
  * Sender role
  * ========================================================= */
 
-#if NODE_ROLE == ROLE_SENDER
-
-static void run_sender(void)
+static void run_sender(void *arg1, void *arg2, void *arg3)
 {
 	struct oz_packet packet;
 
@@ -1038,15 +985,18 @@ static void run_sender(void)
 
 	int ret;
 
+	ARG_UNUSED(arg1);
+	ARG_UNUSED(arg2);
+	ARG_UNUSED(arg3);
 
 	LOG_INF(
-		"Sender started"
+		"Transmitter started"
 	);
 
 
 	LOG_INF(
 		"Destination = 0x%04X",
-		RECEIVER_ADDR
+		PEER_SHORT_ADDR
 	);
 
 
@@ -1080,11 +1030,11 @@ static void run_sender(void)
 
 
 		packet.source_id =
-			SENDER_ADDR;
+			LOCAL_SHORT_ADDR;
 
 
 		packet.destination_id =
-			RECEIVER_ADDR;
+			PEER_SHORT_ADDR;
 
 
 		packet.value =
@@ -1096,26 +1046,26 @@ static void run_sender(void)
 
 
 		print_packet(
-			"SENDER TX",
+			"NODE TX",
 			&packet
 		);
 
 
 		/* -------------------------------------------------
-		 * MAC destination = receiver
+		 * MAC destination = peer
 		 * ------------------------------------------------- */
 
 		ret =
 			send_oz_packet(
 				&packet,
-				RECEIVER_ADDR
+				PEER_SHORT_ADDR
 			);
 
 
 		if (ret) {
 
 			LOG_ERR(
-				"Sender transmission failed: %d",
+				"Transmission failed: %d",
 				ret
 			);
 		}
@@ -1132,14 +1082,10 @@ static void run_sender(void)
 	}
 }
 
-#endif
-
 
 /* =========================================================
  * Receiver role
  * ========================================================= */
-
-#if NODE_ROLE == ROLE_RECEIVER
 
 /* =========================================================
  * Message Processing
@@ -1147,6 +1093,7 @@ static void run_sender(void)
 
 static void process_probe(const struct oz_packet *message)
 {
+	ARG_UNUSED(message);
     LOG_INF("probe processed");
 }
 
@@ -1221,11 +1168,11 @@ static void run_receiver(void)
          * Application destination validation
          * -------------------------------------------------*/ 
         
-        /* Check if it's addressed to us (RECEIVER_ADDR) or is a broadcast (0xFFFF) */
-        if (packet.destination_id != RECEIVER_ADDR && packet.destination_id != 0xFFFF) {
+		/* Accept packets for this node and application broadcasts. */
+		if (packet.destination_id != LOCAL_SHORT_ADDR && packet.destination_id != 0xFFFF) {
              LOG_INF(
                 "Packet ignored: destination=0x%04X, expected=0x%04X or 0xFFFF",
-                packet.destination_id, RECEIVER_ADDR);
+			packet.destination_id, LOCAL_SHORT_ADDR);
 
              continue;
         }
@@ -1247,19 +1194,11 @@ static void run_receiver(void)
         );
 
         /* Process the message if it's addressed to this node */
-        if (packet.destination_id == RECEIVER_ADDR || packet.destination_id == 0xFFFF) {
+        if (packet.destination_id == LOCAL_SHORT_ADDR || packet.destination_id == 0xFFFF) {
              process_message(&packet);
         }
-		
-
-		print_packet(
-			"RECEIVER RX",
-			&packet
-		);
 	}
 }
-
-#endif
 
 
 /* =========================================================
@@ -1279,11 +1218,6 @@ int main(void)
 
 	LOG_INF(
 		"OzturkLab IEEE 802.15.4"
-	);
-
-	LOG_INF(
-		"Role       : %s",
-		role_name()
 	);
 
 	LOG_INF(
@@ -1335,44 +1269,34 @@ int main(void)
 	}
 
 
-	/* =====================================================
-	 * Create the role-specific networking endpoint
-	 * ===================================================== */
-
-#if NODE_ROLE == ROLE_SENDER
 	ret = create_packet_socket();
 	if (ret) {
 		LOG_ERR("Packet socket setup failed: %d", ret);
-		return 0;
+		return ret;
 	}
-#elif NODE_ROLE == ROLE_RECEIVER
+
 	ret = create_receive_context();
 	if (ret) {
 		LOG_ERR("Receiver context setup failed: %d", ret);
-		return 0;
+		return ret;
 	}
-#endif
 
-
-
-	/* =====================================================
-	 * Run configured role
-	 * ===================================================== */
-
-#if NODE_ROLE == ROLE_SENDER
-
-	run_sender();
-
-#elif NODE_ROLE == ROLE_RECEIVER
-
-LOG_INF(
-	"Receiver will be started"
+	LOG_INF("Starting simultaneous transmit and receive");
+	k_thread_create(
+		&tx_thread,
+		tx_thread_stack,
+		K_THREAD_STACK_SIZEOF(tx_thread_stack),
+		run_sender,
+		NULL,
+		NULL,
+		NULL,
+		5,
+		0,
+		K_NO_WAIT
 	);
+	k_thread_name_set(&tx_thread, "ieee802154_tx");
 
 	run_receiver();
-
-
-#endif
 
 
 	return 0;
