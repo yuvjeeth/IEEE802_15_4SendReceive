@@ -11,7 +11,7 @@
  * Topology:
  *
  *      Sender                         Receiver
- *      0x0001   ------------------->  0x0003
+ *      0x0002   ------------------->  0x0003
  *
  * Channel : 15
  * PAN ID  : 0x1234
@@ -1163,34 +1163,23 @@ static void run_receiver(void)
 {
 	struct oz_packet packet;
 	struct received_frame frame;
-
 	int ret;
+	bool have_last_sequence = false;
+	uint16_t last_sequence = 0;
+	uint32_t received_count = 0;
+	uint32_t estimated_lost_count = 0;
 
-	
-	LOG_INF(
-		"Receiver started"
-	);
-
-
-	LOG_INF(
-		"Waiting for packets..."
-	);
-
+	LOG_INF("Receiver started");
+	LOG_INF("Waiting for packets...");
+	printk("RSSI_CSV,timestamp_ms,sequence,source,destination,rssi_dbm,received_total,estimated_lost_total\n");
 
 	while (1) {
-
-		
-		ret = k_msgq_get(
-			&receive_queue,
-			&frame,
-			K_SECONDS(RX_WAIT_TIMEOUT_SECONDS)
-		);
+		ret = k_msgq_get(&receive_queue, &frame,
+				 K_SECONDS(RX_WAIT_TIMEOUT_SECONDS));
 
 		if (ret == -EAGAIN) {
-			LOG_INF(
-				"No packet callback in the last %d seconds",
-				RX_WAIT_TIMEOUT_SECONDS
-			);
+			LOG_INF("No packet callback in the last %d seconds",
+				RX_WAIT_TIMEOUT_SECONDS);
 			continue;
 		}
 
@@ -1199,63 +1188,63 @@ static void run_receiver(void)
 			continue;
 		}
 
-		LOG_INF("Packet received with size %d", (int)frame.length);
-		printk("RX: ");
-		for (size_t i = 0; (i < frame.length) && (i < 20); i++) {
-			printk("%02X ", frame.data[i]);
-		}
-		printk("\n");
-
 		if (!deserialize_packet(frame.data, frame.length, &packet)) {
-			LOG_INF("Non-OZ packet ignored");
+			LOG_INF("Non-OZ packet ignored (length=%d)",
+				(int)frame.length);
 			continue;
 		}
-		
 
+		if (packet.destination_id != RECEIVER_ADDR &&
+		    packet.destination_id != 0xFFFF) {
+			LOG_INF("Packet ignored: destination=0x%04X",
+				packet.destination_id);
+			continue;
+		}
 
-		/* -------------------------------------------------
-		 * Application destination validation
-		 * -------------------------------------------------*/ 
+		/*
+		 * Estimate missing application sequence numbers. This assumes
+		 * the sender transmits monotonically increasing 16-bit sequence
+		 * numbers and does not restart during the measurement run.
+		 */
+		if (have_last_sequence) {
+			uint16_t delta = (uint16_t)(packet.sequence - last_sequence);
 
-		/* -------------------------------------------------
-         * Application destination validation
-         * -------------------------------------------------*/ 
-        
-        /* Check if it's addressed to us (RECEIVER_ADDR) or is a broadcast (0xFFFF) */
-        if (packet.destination_id != RECEIVER_ADDR && packet.destination_id != 0xFFFF) {
-             LOG_INF(
-                "Packet ignored: destination=0x%04X, expected=0x%04X or 0xFFFF",
-                packet.destination_id, RECEIVER_ADDR);
+			if (delta > 1 && delta < 0x8000) {
+				estimated_lost_count += (uint32_t)(delta - 1);
+			}
+		}
 
-             continue;
-        }
+		if (!have_last_sequence ||
+		    (uint16_t)(packet.sequence - last_sequence) < 0x8000) {
+			last_sequence = packet.sequence;
+			have_last_sequence = true;
+		}
 
-        LOG_INF(
-            "MAC source = 0x%04X",
-            frame.mac_source
-        );
+		received_count++;
 
-        if (frame.rssi_dbm == IEEE802154_MAC_RSSI_DBM_UNDEFINED) {
-            LOG_INF("RSSI       = unavailable");
-        } else {
-            LOG_INF("RSSI       = %d dBm", (int)frame.rssi_dbm);
-        }
+		LOG_INF("RX seq=%u src=0x%04X dst=0x%04X value=%d",
+			packet.sequence, packet.source_id,
+			packet.destination_id, packet.value);
+		LOG_INF("MAC source=0x%04X", frame.mac_source);
 
-        print_packet(
-            "RECEIVER RX",
-            &packet
-        );
+		if (frame.rssi_dbm == IEEE802154_MAC_RSSI_DBM_UNDEFINED) {
+			LOG_WRN("RSSI unavailable in Zephyr packet metadata; "
+				"use the sniffer RSSI field in Wireshark");
+			printk("RSSI_CSV,%llu,%u,0x%04X,0x%04X,NA,%u,%u\n",
+			       (unsigned long long)k_uptime_get(),
+			       packet.sequence, packet.source_id,
+			       packet.destination_id, received_count,
+			       estimated_lost_count);
+		} else {
+			LOG_INF("RSSI=%d dBm", (int)frame.rssi_dbm);
+			printk("RSSI_CSV,%llu,%u,0x%04X,0x%04X,%d,%u,%u\n",
+			       (unsigned long long)k_uptime_get(),
+			       packet.sequence, packet.source_id,
+			       packet.destination_id, (int)frame.rssi_dbm,
+			       received_count, estimated_lost_count);
+		}
 
-        /* Process the message if it's addressed to this node */
-        if (packet.destination_id == RECEIVER_ADDR || packet.destination_id == 0xFFFF) {
-             process_message(&packet);
-        }
-		
-
-		print_packet(
-			"RECEIVER RX",
-			&packet
-		);
+		process_message(&packet);
 	}
 }
 
