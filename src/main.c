@@ -65,7 +65,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * ROLE_RECEIVER
  */
 
-#define NODE_ROLE         ROLE_RECEIVER
+#define NODE_ROLE         ROLE_SENDER
 
 
 /* =========================================================
@@ -97,11 +97,15 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 #define PROTOCOL_VERSION         1
 #define MESSAGE_TYPE_DATA        1
+#define MESSAGE_TYPE_BATCH_END   2
+#define PACKETS_PER_BATCH        100
+#define BATCH_END_RETRIES        3
+#define BATCH_END_RETRY_MS       100
 
 #define TX_PERIOD_MS             1000
 
 #define RX_QUEUE_DEPTH           4
-#define RX_WAIT_TIMEOUT_SECONDS  5
+#define RX_WAIT_TIMEOUT_SECONDS  110
 
 /* =========================================================
  * Application payload
@@ -1050,7 +1054,9 @@ static void run_sender(void)
 	);
 
 
-	while (1) {
+	for (uint16_t packet_index = 0;
+	     packet_index < PACKETS_PER_BATCH;
+	     packet_index++) {
 
 
 		/* -------------------------------------------------
@@ -1124,12 +1130,31 @@ static void run_sender(void)
 		value++;
 
 
-		k_sleep(
-			K_MSEC(
-				TX_PERIOD_MS
-			)
-		);
+		if (packet_index + 1 < PACKETS_PER_BATCH) {
+			k_sleep(K_MSEC(TX_PERIOD_MS));
+		}
 	}
+
+	memset(&packet, 0, sizeof(packet));
+	packet.signature[0] = 'O';
+	packet.signature[1] = 'Z';
+	packet.version = PROTOCOL_VERSION;
+	packet.message_type = MESSAGE_TYPE_BATCH_END;
+	packet.source_id = SENDER_ADDR;
+	packet.destination_id = RECEIVER_ADDR;
+	packet.sequence = PACKETS_PER_BATCH;
+
+	for (int retry = 0; retry < BATCH_END_RETRIES; retry++) {
+		ret = send_oz_packet(&packet, RECEIVER_ADDR);
+		if (ret != 0) {
+			LOG_ERR("Batch-end marker transmission failed: %d", ret);
+		}
+		if (retry + 1 < BATCH_END_RETRIES) {
+			k_sleep(K_MSEC(BATCH_END_RETRY_MS));
+		}
+	}
+
+	LOG_INF("Measurement batch complete: %u data packets", PACKETS_PER_BATCH);
 }
 
 #endif
@@ -1158,28 +1183,103 @@ static void process_message(const struct oz_packet *message)
     }
 }
 
+static uint32_t integer_sqrt(uint64_t value)
+{
+	uint64_t result = 0;
+	uint64_t bit = (uint64_t)1 << 62;
+
+	while (bit > value) {
+		bit >>= 2;
+	}
+
+	while (bit != 0) {
+		if (value >= result + bit) {
+			value -= result + bit;
+			result = (result >> 1) + bit;
+		} else {
+			result >>= 1;
+		}
+		bit >>= 2;
+	}
+
+	return (uint32_t)result;
+}
+
+static void print_dbm_hundredths(int32_t value)
+{
+	uint32_t absolute_value = (uint32_t)(value < 0 ? -value : value);
+
+	printk("%s%u.%02u", value < 0 ? "-" : "",
+	       absolute_value / 100, absolute_value % 100);
+}
+
+static void print_batch_summary(uint32_t received_count,
+				int32_t rssi_sum_dbm,
+				int64_t rssi_sum_squares,
+				int16_t rssi_min_dbm,
+				int16_t rssi_max_dbm,
+				uint32_t rssi_sample_count)
+{
+	uint32_t lost_count = PACKETS_PER_BATCH - received_count;
+	int32_t mean_hundredths;
+	int64_t variance_numerator;
+	uint64_t variance_hundredths_squared;
+	uint32_t stddev_hundredths;
+
+	printk("MEASUREMENT,%u,%u,%u,", PACKETS_PER_BATCH,
+	       received_count, lost_count);
+
+	if (rssi_sample_count == 0) {
+		printk("NA,NA,NA,NA,0\n");
+		return;
+	}
+
+	mean_hundredths = (rssi_sum_dbm * 100) / (int32_t)rssi_sample_count;
+	variance_numerator =
+		((int64_t)rssi_sample_count * rssi_sum_squares) -
+		((int64_t)rssi_sum_dbm * rssi_sum_dbm);
+	variance_hundredths_squared =
+		((uint64_t)variance_numerator * 10000U) /
+		((uint64_t)rssi_sample_count * rssi_sample_count);
+	stddev_hundredths = integer_sqrt(variance_hundredths_squared);
+
+	print_dbm_hundredths(mean_hundredths);
+	printk(",%d,%d,", rssi_min_dbm, rssi_max_dbm);
+	print_dbm_hundredths((int32_t)stddev_hundredths);
+	printk(",%u\n", rssi_sample_count);
+}
+
 
 static void run_receiver(void)
 {
 	struct oz_packet packet;
 	struct received_frame frame;
 	int ret;
-	bool have_last_sequence = false;
-	uint16_t last_sequence = 0;
+	uint8_t received_bitmap[(PACKETS_PER_BATCH + 7) / 8] = { 0 };
 	uint32_t received_count = 0;
-	uint32_t estimated_lost_count = 0;
+	int32_t rssi_sum_dbm = 0;
+	int64_t rssi_sum_squares = 0;
+	int16_t rssi_min_dbm = INT16_MAX;
+	int16_t rssi_max_dbm = INT16_MIN;
+	uint32_t rssi_sample_count = 0;
+	bool batch_active = false;
 
 	LOG_INF("Receiver started");
 	LOG_INF("Waiting for packets...");
-	printk("RSSI_CSV,timestamp_ms,sequence,source,destination,rssi_dbm,received_total,estimated_lost_total\n");
+	printk("MEASUREMENT,sent,received,lost,mean_rssi_dbm,min_rssi_dbm,max_rssi_dbm,stddev_rssi_dbm,rssi_samples\n");
 
 	while (1) {
 		ret = k_msgq_get(&receive_queue, &frame,
 				 K_SECONDS(RX_WAIT_TIMEOUT_SECONDS));
 
 		if (ret == -EAGAIN) {
-			LOG_INF("No packet callback in the last %d seconds",
-				RX_WAIT_TIMEOUT_SECONDS);
+			if (batch_active) {
+				print_batch_summary(received_count, rssi_sum_dbm,
+						    rssi_sum_squares, rssi_min_dbm,
+						    rssi_max_dbm, rssi_sample_count);
+				return;
+			}
+			LOG_INF("Waiting for first measurement packet");
 			continue;
 		}
 
@@ -1201,26 +1301,35 @@ static void run_receiver(void)
 			continue;
 		}
 
-		/*
-		 * Estimate missing application sequence numbers. This assumes
-		 * the sender transmits monotonically increasing 16-bit sequence
-		 * numbers and does not restart during the measurement run.
-		 */
-		if (have_last_sequence) {
-			uint16_t delta = (uint16_t)(packet.sequence - last_sequence);
-
-			if (delta > 1 && delta < 0x8000) {
-				estimated_lost_count += (uint32_t)(delta - 1);
-			}
+		if (packet.source_id != SENDER_ADDR) {
+			LOG_INF("Packet ignored: source=0x%04X", packet.source_id);
+			continue;
 		}
 
-		if (!have_last_sequence ||
-		    (uint16_t)(packet.sequence - last_sequence) < 0x8000) {
-			last_sequence = packet.sequence;
-			have_last_sequence = true;
+		if (packet.message_type == MESSAGE_TYPE_BATCH_END) {
+			print_batch_summary(received_count, rssi_sum_dbm,
+					    rssi_sum_squares, rssi_min_dbm,
+					    rssi_max_dbm, rssi_sample_count);
+			return;
 		}
 
+		if (packet.message_type != MESSAGE_TYPE_DATA ||
+		    packet.sequence == 0 ||
+		    packet.sequence > PACKETS_PER_BATCH) {
+			LOG_INF("Ignoring non-data or out-of-range packet");
+			continue;
+		}
+
+		uint16_t sequence_index = packet.sequence - 1;
+		uint8_t sequence_mask = 1U << (sequence_index % 8);
+		if ((received_bitmap[sequence_index / 8] & sequence_mask) != 0) {
+			LOG_WRN("Duplicate sequence %u ignored", packet.sequence);
+			continue;
+		}
+
+		received_bitmap[sequence_index / 8] |= sequence_mask;
 		received_count++;
+		batch_active = true;
 
 		LOG_INF("RX seq=%u src=0x%04X dst=0x%04X value=%d",
 			packet.sequence, packet.source_id,
@@ -1230,21 +1339,28 @@ static void run_receiver(void)
 		if (frame.rssi_dbm == IEEE802154_MAC_RSSI_DBM_UNDEFINED) {
 			LOG_WRN("RSSI unavailable in Zephyr packet metadata; "
 				"use the sniffer RSSI field in Wireshark");
-			printk("RSSI_CSV,%llu,%u,0x%04X,0x%04X,NA,%u,%u\n",
-			       (unsigned long long)k_uptime_get(),
-			       packet.sequence, packet.source_id,
-			       packet.destination_id, received_count,
-			       estimated_lost_count);
 		} else {
 			LOG_INF("RSSI=%d dBm", (int)frame.rssi_dbm);
-			printk("RSSI_CSV,%llu,%u,0x%04X,0x%04X,%d,%u,%u\n",
-			       (unsigned long long)k_uptime_get(),
-			       packet.sequence, packet.source_id,
-			       packet.destination_id, (int)frame.rssi_dbm,
-			       received_count, estimated_lost_count);
+			rssi_sum_dbm += frame.rssi_dbm;
+			rssi_sum_squares +=
+				(int64_t)frame.rssi_dbm * frame.rssi_dbm;
+			rssi_sample_count++;
+			if (frame.rssi_dbm < rssi_min_dbm) {
+				rssi_min_dbm = frame.rssi_dbm;
+			}
+			if (frame.rssi_dbm > rssi_max_dbm) {
+				rssi_max_dbm = frame.rssi_dbm;
+			}
 		}
 
 		process_message(&packet);
+
+		if (received_count == PACKETS_PER_BATCH) {
+			print_batch_summary(received_count, rssi_sum_dbm,
+					    rssi_sum_squares, rssi_min_dbm,
+					    rssi_max_dbm, rssi_sample_count);
+			return;
+		}
 	}
 }
 
