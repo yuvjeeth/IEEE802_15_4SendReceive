@@ -4,6 +4,13 @@ set(BOARD OzturkLab/nrf52840)
 
 find_package(Zephyr REQUIRED HINTS $ENV{ZEPHYR_BASE})
 
-project(nrf52840_blinky)
+project(ieee802154_data_collection_tree)
 
-target_sources(app PRIVATE src/main.c)
+target_sources(app PRIVATE
+	src/main.c
+	src/radio.c
+	src/message.c
+	src/network.c
+	src/node.c
+	src/root.c
+)
