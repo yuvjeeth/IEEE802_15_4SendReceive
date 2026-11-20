@@ -8,9 +8,4 @@ project(ieee802154_data_collection_tree)
 
 target_sources(app PRIVATE
 	src/main.c
-	src/radio.c
-	src/message.c
-	src/network.c
-	src/node.c
-	src/root.c
 )
