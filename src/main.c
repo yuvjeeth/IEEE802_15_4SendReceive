@@ -13,7 +13,7 @@
  *
  *      PROBE -> HEARTBEAT -> JOIN_REQUEST -> JOIN_RESPONSE -> JOIN_ACKNOWLEDGE
  *
- * Channel : 15
+ * Channel : 14
  * PAN ID  : 0x1234
  *
  * Zephyr / NCS:
@@ -36,7 +36,7 @@
  *
  * When APPLY_MAC_SHORT_ADDRESS is 1 the node additionally writes its
  * assigned address into the IEEE 802.15.4 short address after joining,
- * so the MAC source address seen in Wireshark equals the assigned
+ * so the MAC source address of its frames equals the assigned
  * address.  If SET_SHORT_ADDR fails on your build the protocol still
  * works (a warning is printed).
  * ---------------------------------------------------------------
@@ -56,8 +56,16 @@
  *   16   1   Hop count            (distance from the root)
  *   17   2   Sequence number
  *   19   2   Node UID             (identifies a joining node)
- *   21   2   Value                (HEARTBEAT: probe RSSI, JOIN_RESPONSE:
- *                                  status, DATA: sensor value)
+ *   21   2   Value                (HEARTBEAT: RSSI of the message it
+ *                                  answers, JOIN_RESPONSE: status,
+ *                                  DATA: sensor value)
+ *
+ * HEARTBEAT has two uses:
+ *   - reply to a PROBE   (link destination 0xFFFE, UID = prober's UID)
+ *   - parent check       (link destination = parent or child).  Every
+ *     5 s a child sends one to its parent and the parent answers.  A
+ *     child whose last PARENT_LOSS_LIMIT checks went unanswered
+ *     declares its parent lost and rejoins.
  *
  * JOIN_RESPONSE status values:
  *   0  OK               address assigned
@@ -134,7 +142,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 
 
 /* =========================================================
- * IEEE 802.15.4 configuration (unchanged)
+ * IEEE 802.15.4 configuration
  * ========================================================= */
 
 #define IEEE802154_CHANNEL       14
@@ -207,6 +215,9 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define JOIN_ACK_TIMEOUT_MS            3000  /* root waits for ACK       */
 #define ROOT_RESPONSE_RETRIES          3     /* JOIN_RESPONSE resends    */
 #define JOIN_FAIL_BACKOFF_MS           3000  /* after failed join        */
+#define PARENT_CHECK_PERIOD_MS         5000 /* child checks its parent  */
+#define PARENT_LOSS_LIMIT              3     /* unanswered checks before
+					      * the parent is lost       */
 
 /* Tree limits */
 #define JOIN_HOP_LIMIT                 4     /* max depth of the tree    */
@@ -218,7 +229,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * Types
  * ========================================================= */
 
-enum node_state {
+enum node_state { 
 	NODE_UNREGISTERED,
 	NODE_PROBING,
 	NODE_WAITING_FOR_JOIN_RESPONSE,
@@ -280,9 +291,12 @@ struct node_context {
 	uint16_t join_seq;          /* sequence of the current join        */
 	uint16_t data_seq;          /* sensor message sequence             */
 	uint8_t  join_attempts;
+	uint8_t  unanswered_checks; /* parent checks sent since the parent
+				     * last answered                      */
 
-	int64_t  deadline;          /* state timer                         */
+	int64_t  deadline;         /* state timer                         */
 	int64_t  next_data;         /* next sensor transmission            */
+	int64_t  next_check;        /* next parent check                   */
 
 	struct candidate candidates[MAX_CANDIDATES];
 	uint8_t  candidate_count;
@@ -634,11 +648,18 @@ static int configure_ieee802154(void)
 }
 
 /* Re-program the 802.15.4 short address after the join result changes
- * (see ADDRESSING ASSUMPTION).  Never fatal. */
+ * (see ADDRESSING ASSUMPTION).  Never fatal.
+ *
+ * Zephyr only allows the short address to change while the interface is
+ * not associated, and setting it to 0xFFFF (leaving) also wipes the PAN
+ * ID, which makes the radio drop every frame sent to PAN 0x1234.  So:
+ *   1. leave       (short address 0xFFFF, always allowed)
+ *   2. restore the PAN ID
+ *   3. set the new short address, unless we are leaving */
 static void apply_mac_short_address(uint16_t address)
 {
 #if APPLY_MAC_SHORT_ADDRESS
-	uint16_t value = address;
+	uint16_t value;
 	int ret;
 
 	if (net_if_is_up(iface)) {
@@ -650,13 +671,34 @@ static void apply_mac_short_address(uint16_t address)
 		}
 	}
 
+	value = MAC_NOT_ASSOCIATED;
 	ret = net_mgmt(NET_REQUEST_IEEE802154_SET_SHORT_ADDR,
 		       iface, &value, sizeof(value));
 	if (ret) {
-		PLOG("WARN: SET_SHORT_ADDR 0x%04X failed (%d); "
-		     "app-layer addressing still works", address, ret);
-	} else {
-		PLOG("MAC short address set to 0x%04X", address);
+		PLOG("WARN: leaving the PAN failed (%d)", ret);
+	}
+
+	value = IEEE802154_PAN_ID;
+	ret = net_mgmt(NET_REQUEST_IEEE802154_SET_PAN_ID,
+		       iface, &value, sizeof(value));
+	if (ret) {
+		PLOG("ERROR: restoring PAN ID 0x%04X failed (%d)",
+		     IEEE802154_PAN_ID, ret);
+	}
+
+	if (address != MAC_NOT_ASSOCIATED) {
+		value = address;
+		ret = net_mgmt(NET_REQUEST_IEEE802154_SET_SHORT_ADDR,
+			       iface, &value, sizeof(value));
+		if (ret) {
+			PLOG("WARN: SET_SHORT_ADDR 0x%04X failed (%d); "
+			     "app-layer addressing still works", address, ret);
+		}
+	}
+
+	if (ret == 0) {
+		PLOG("MAC short address set to 0x%04X (PAN 0x%04X)",
+		     address, IEEE802154_PAN_ID);
 	}
 
 	ret = net_if_up(iface);
@@ -1118,7 +1160,9 @@ static void accept_join_response(const struct oz_packet *p)
 	node.parent    = p->parent_address;
 	node.hop_count = p->hop_count;
 	node.data_seq  = 0;
-	node.next_data = k_uptime_get() + TX_PERIOD_MS;
+	node.unanswered_checks = 0;
+	node.next_data  = k_uptime_get() + TX_PERIOD_MS;
+	node.next_check = k_uptime_get() + PARENT_CHECK_PERIOD_MS;
 
 	set_state(NODE_REGISTERED);
 
@@ -1553,8 +1597,41 @@ static void handle_probe(const struct oz_packet *p, int16_t rssi)
 	send_packet(&hb);
 }
 
+/* Parent check: a HEARTBEAT sent straight to one neighbour.
+ * The child sends one to its parent every PARENT_CHECK_PERIOD_MS, and
+ * the parent answers with one back to the child. */
+static void send_heartbeat_to(uint16_t neighbour, uint16_t sequence,
+			      int16_t rssi)
+{
+	struct oz_packet hb;
+
+	init_packet(&hb, MESSAGE_TYPE_HEARTBEAT,
+		    node.address, neighbour,
+		    neighbour, sequence);
+
+	hb.parent_address = node.parent;
+	hb.hop_count      = node.hop_count;
+	hb.value          = rssi;
+
+	send_packet(&hb);
+}
+
 static void handle_heartbeat(const struct oz_packet *p, int16_t rssi)
 {
+	if (node.state == NODE_REGISTERED) {
+		/* From my parent: the answer to my check, it is alive. */
+		if (!IS_ROOT && (p->source_address == node.parent)) {
+			node.unanswered_checks = 0;
+			return;
+		}
+
+		/* From a child: it is checking on me, so answer. */
+		if (is_node_address(p->source_address)) {
+			send_heartbeat_to(p->source_address, p->sequence, rssi);
+		}
+		return;
+	}
+
 	if (node.state != NODE_PROBING) {
 		return;
 	}
@@ -1997,6 +2074,23 @@ static void service_timers(void)
 		break;
 
 	case NODE_REGISTERED:
+		if (now >= node.next_check) {
+			if (node.unanswered_checks >= PARENT_LOSS_LIMIT) {
+				PLOG("PARENT LOST: " ADDR_FMT " did not answer "
+				     "the last %u checks",
+				     ADDR_ARG(node.parent),
+				     (unsigned int)PARENT_LOSS_LIMIT);
+				enter_unregistered("parent lost, rejoining", 0);
+				break;
+			}
+
+			node.next_check = now + PARENT_CHECK_PERIOD_MS;
+			node.ctrl_seq++;
+			send_heartbeat_to(node.parent, node.ctrl_seq,
+					  IEEE802154_MAC_RSSI_DBM_UNDEFINED);
+			node.unanswered_checks++;
+		}
+
 		if (now >= node.next_data) {
 			node.next_data = now + TX_PERIOD_MS;
 			send_sensor_data();
