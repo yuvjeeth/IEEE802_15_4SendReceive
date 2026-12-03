@@ -1,17 +1,25 @@
 /*
  * OzturkLab nRF52840
  *
- * IEEE 802.15.4 data-collection tree (root network only)
+ * IEEE 802.15.4 data-collection tree (multi-cluster)
  * COMPE 662 - dynamic address assignment and tree formation
  *
  * One source file, two images:
  *
- *      ROLE_ROOT   fixed address 1:254, allocates addresses, collects data
+ *      ROLE_ROOT   fixed address 1:254, cluster head of network 1,
+ *                  hands out network IDs, collects data
  *      ROLE_NODE   starts unregistered, joins the tree, sends sensor data
  *
  * Join protocol:
  *
  *      PROBE -> HEARTBEAT -> JOIN_REQUEST -> JOIN_RESPONSE -> JOIN_ACKNOWLEDGE
+ *
+ * Clusters:
+ *   - A cluster head (the root, or a node with address N:254) gives
+ *     addresses N:1..N:253 to nodes that join it directly.
+ *   - A plain member that receives a JOIN_REQUEST asks the root for a new
+ *     network ID (NETIDREQ / NETIDRESP).  It then becomes a ROUTER and
+ *     the joining node becomes CLUSTERHEAD of the new network (N:254).
  *
  * Channel : 14
  * PAN ID  : 0x1234
@@ -52,7 +60,8 @@
  *    8   2   Link source          (node that transmitted this hop)
  *   10   2   Link destination     (next hop; 0xFFFE = joining node)
  *   12   2   Parent address       (selected / current parent)
- *   14   2   Assigned address     (address supplied by the root)
+ *   14   2   Assigned address     (address supplied by the cluster head,
+ *                                  NETIDRESP: new cluster head N:254)
  *   16   1   Hop count            (distance from the root)
  *   17   2   Sequence number
  *   19   2   Node UID             (identifies a joining node)
@@ -67,10 +76,10 @@
  *     child whose last PARENT_LOSS_LIMIT checks went unanswered
  *     declares its parent lost and rejoins.
  *
- * JOIN_RESPONSE status values:
- *   0  OK               address assigned
- *   1  POOL_EXHAUSTED   join failure, no free address
- *   2  NOT_REGISTERED   sent by the root in reply to DATA from an address
+ * JOIN_RESPONSE / NETIDRESP status values:
+ *   0  OK               address (or network ID) assigned
+ *   1  POOL_EXHAUSTED   join failure, no free address / network ID
+ *   2  NOT_REGISTERED   sent by a cluster head in reply to DATA from an address
  *                       it does not hold for that UID (released after a
  *                       lost JOIN_ACKNOWLEDGE, or root rebooted).  The
  *                       node goes back to UNREGISTERED and rejoins.
@@ -131,11 +140,17 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
  * TEST_IGNORE_ROOT_HEARTBEAT     node : ignore heartbeats from the root so
  *                                the node must pick another node as its
  *                                parent (Test 8 data forwarding)
+ * TEST_CLUSTER_LIMIT             all  : 0 = normal (a cluster head takes
+ *                                up to 253 members).  N = a cluster head
+ *                                takes only N members, so the next node
+ *                                forms a new cluster (Test 9; 1 shows it
+ *                                with 3 nodes, the spec's value is 2)
  */
 #define TEST_DROP_FIRST_JOIN_RESPONSE   0
 #define TEST_DROP_FIRST_JOIN_ACK        0
 #define TEST_SEND_INVALID_PACKETS       0
 #define TEST_IGNORE_ROOT_HEARTBEAT      0
+#define TEST_CLUSTER_LIMIT              1
 
 /* Raw hex dump of every transmitted frame (original debug print). */
 #define DUMP_RAW_FRAMES                 0
@@ -164,23 +179,31 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define MAKE_ADDRESS(network, node) \
 	((((network) & 0xFF) << 8) | ((node) & 0xFF))
 
-#define NETWORK_ID               1
 #define ROOT_ADDRESS             MAKE_ADDRESS(1, 254)   /* 1:254   */
 #define BROADCAST_ADDRESS        0xFFFF                 /* 255:255 */
 #define UNASSIGNED_ADDRESS       0xFFFE                 /* 255:254 */
 
-#define FIRST_NODE_ID            1
+#define FIRST_NODE_ID            1      /* members are N:1 .. N:253 */
 #define LAST_NODE_ID             253
+#define HEAD_NODE_ID             254    /* cluster head is N:254    */
 
-/* Number of addresses the root is allowed to hand out.  Lower this
- * (e.g. to 2) to demonstrate "address pool exhausted". */
-#define ADDRESS_POOL_LIMIT       LAST_NODE_ID
+/* Network IDs the root can give to new clusters (network 1 is the
+ * root's own). */
+#define FIRST_CHILD_NETWORK      2
+#define MAX_NETWORKS             8
+
+/* Members one cluster head accepts: every free node ID normally,
+ * fewer when TEST_CLUSTER_LIMIT is set (Test 9). */
+#if TEST_CLUSTER_LIMIT
+#define CLUSTER_MEMBER_LIMIT     TEST_CLUSTER_LIMIT
+#else
+#define CLUSTER_MEMBER_LIMIT     (LAST_NODE_ID - FIRST_NODE_ID + 1)
+#endif
 
 #define ADDR_NET(a)              ((unsigned int)(((a) >> 8) & 0xFF))
-#define ADDR_NODE(a)             ((unsigned int)((a) & 0xFF))
 #define NODE_ID(a)               ((unsigned int)((a) & 0xFF))
 #define ADDR_FMT                 "%u:%u"
-#define ADDR_ARG(a)              ADDR_NET(a), ADDR_NODE(a)
+#define ADDR_ARG(a)              ADDR_NET(a), NODE_ID(a)
 
 
 /* =========================================================
@@ -196,8 +219,8 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define MESSAGE_TYPE_JOIN_RESPONSE     4
 #define MESSAGE_TYPE_JOIN_ACKNOWLEDGE  5
 #define MESSAGE_TYPE_DATA              6
-#define MESSAGE_TYPE_NETIDREQ          7   /* multi-network: not used */
-#define MESSAGE_TYPE_NETIDRESP         8   /* multi-network: not used */
+#define MESSAGE_TYPE_NETIDREQ          7
+#define MESSAGE_TYPE_NETIDRESP         8
 #define MESSAGE_TYPE_MAX               8
 
 /* JOIN_RESPONSE status (carried in the value field) */
@@ -213,7 +236,9 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define JOIN_RESPONSE_TIMEOUT_MS       2500
 #define JOIN_MAX_ATTEMPTS              3     /* join request sends       */
 #define JOIN_ACK_TIMEOUT_MS            3000  /* root waits for ACK       */
-#define ROOT_RESPONSE_RETRIES          3     /* JOIN_RESPONSE resends    */
+#define JOIN_RESPONSE_RETRIES          3     /* head resends JOIN_RESPONSE */
+#define NETID_TIMEOUT_MS               2000  /* member waits NETIDRESP   */
+#define NETID_MAX_ATTEMPTS             3     /* NETIDREQ sends           */
 #define JOIN_FAIL_BACKOFF_MS           3000  /* after failed join        */
 #define PARENT_CHECK_PERIOD_MS         5000 /* child checks its parent  */
 #define PARENT_LOSS_LIMIT              3     /* unanswered checks before
@@ -223,6 +248,7 @@ LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
 #define JOIN_HOP_LIMIT                 4     /* max depth of the tree    */
 #define MAX_CANDIDATES                 8
 #define MAX_ROUTES                     32
+#define MAX_DATA_SOURCES               16    /* nodes the root tracks    */
 
 
 /* =========================================================
@@ -233,7 +259,9 @@ enum node_state {
 	NODE_UNREGISTERED,
 	NODE_PROBING,
 	NODE_WAITING_FOR_JOIN_RESPONSE,
-	NODE_REGISTERED
+	NODE_REGISTERED,
+	NODE_CLUSTERHEAD,       /* hands out addresses in its network   */
+	NODE_ROUTER             /* links its cluster to a new cluster   */
 };
 
 struct oz_packet {
@@ -252,9 +280,9 @@ struct oz_packet {
 	int16_t  value;
 };
 
-/* Root address allocation table entry.  The first six fields are the
- * structure given in the assignment; the rest support timeouts,
- * duplicate detection and missing-data reporting. */
+/* Cluster head address allocation table entry.  The first six fields
+ * are the structure given in the assignment; the rest support timeouts
+ * and duplicate detection. */
 struct address_record {
 	uint16_t address;
 	uint16_t parent;
@@ -266,11 +294,35 @@ struct address_record {
 	uint16_t node_uid;          /* identity of the joining node        */
 	int64_t  deadline;          /* JOIN_ACK timeout                    */
 	uint8_t  retries;           /* JOIN_RESPONSE retransmissions       */
+};
 
-	bool     data_seen;         /* data statistics                     */
+/* Root only: one entry per network ID handed out. */
+struct network_record {
+	uint16_t router;            /* member that asked for it            */
+	uint16_t head_uid;          /* node that becomes cluster head      */
+	uint16_t request_sequence;
+	bool     pending;           /* waiting for the head's JOIN_ACK     */
+	bool     active;
+};
+
+/* Root only: sensor data statistics per sending node. */
+struct data_record {
+	uint16_t address;           /* 0 = unused                          */
+	uint16_t node_uid;
 	uint16_t last_data_seq;
-	uint32_t data_received;
-	uint32_t data_missing;
+	uint32_t received;
+	uint32_t missing;
+};
+
+/* Member only: the new cluster it is creating (at most one). */
+struct new_cluster {
+	bool     busy;              /* NETIDREQ sent or cluster made       */
+	uint16_t head_uid;          /* joining node, future cluster head   */
+	uint16_t join_seq;          /* its JOIN_REQUEST sequence           */
+	uint16_t netid_seq;         /* our NETIDREQ sequence               */
+	uint8_t  network_id;        /* 0 until the NETIDRESP arrives       */
+	uint8_t  attempts;
+	int64_t  deadline;
 };
 
 struct candidate {
@@ -344,8 +396,14 @@ K_MSGQ_DEFINE(receive_queue,
 
 static struct node_context node;
 
-/* Root only: indexed directly by node ID (1..253). */
+/* Cluster heads only: indexed directly by node ID (1..253). */
 static struct address_record records[LAST_NODE_ID + 1];
+
+/* Root only: indexed by network ID (2..MAX_NETWORKS). */
+static struct network_record networks[MAX_NETWORKS + 1];
+static struct data_record data_records[MAX_DATA_SOURCES];
+
+static struct new_cluster new_cluster;
 
 /* Learned downward routes: dest -> next hop. */
 static struct route_entry routes[MAX_ROUTES];
@@ -384,6 +442,10 @@ static const char *state_name(enum node_state state)
 		return "WAITING_FOR_JOIN_RESPONSE";
 	case NODE_REGISTERED:
 		return "REGISTERED";
+	case NODE_CLUSTERHEAD:
+		return "CLUSTERHEAD";
+	case NODE_ROUTER:
+		return "ROUTER";
 	default:
 		return "?";
 	}
@@ -449,11 +511,30 @@ static void trace_packet(const char *dir,
 	     rssi_str(rb, sizeof(rb), rssi));
 }
 
-static bool is_node_address(uint16_t address)
+/* Any real node address N:1 .. N:254 (not broadcast / unassigned). */
+static bool is_valid_address(uint16_t address)
 {
-	return (ADDR_NET(address) == NETWORK_ID) &&
+	return (ADDR_NET(address) >= 1) && (ADDR_NET(address) <= 254) &&
 	       (NODE_ID(address) >= FIRST_NODE_ID) &&
-	       (NODE_ID(address) <= LAST_NODE_ID);
+	       (NODE_ID(address) <= HEAD_NODE_ID);
+}
+
+/* Has an address: member, cluster head or router. */
+static bool is_joined(void)
+{
+	return (node.state == NODE_REGISTERED) ||
+	       (node.state == NODE_CLUSTERHEAD) ||
+	       (node.state == NODE_ROUTER);
+}
+
+static bool is_cluster_head(void)
+{
+	return node.state == NODE_CLUSTERHEAD;
+}
+
+static unsigned int my_network(void)
+{
+	return ADDR_NET(node.address);
 }
 
 
@@ -869,7 +950,7 @@ static void forward_packet(const struct oz_packet *in, uint16_t next_hop)
 
 static void route_learn(uint16_t dest, uint16_t next_hop)
 {
-	if (!is_node_address(dest) || (dest == node.address) ||
+	if (!is_valid_address(dest) || (dest == node.address) ||
 	    (next_hop == UNASSIGNED_ADDRESS)) {
 		return;
 	}
@@ -903,6 +984,21 @@ static uint16_t route_lookup(uint16_t dest)
 	}
 
 	return UNASSIGNED_ADDRESS;
+}
+
+/* Send a packet one hop down the tree toward its destination. */
+static void forward_down(const struct oz_packet *p)
+{
+	uint16_t next = route_lookup(p->destination_address);
+
+	if (next == UNASSIGNED_ADDRESS) {
+		PLOG("%s dropped: no route to " ADDR_FMT,
+		     type_name(p->message_type),
+		     ADDR_ARG(p->destination_address));
+		return;
+	}
+
+	forward_packet(p, next);
 }
 
 
@@ -944,7 +1040,7 @@ static uint16_t make_node_uid(void)
 
 static void enter_unregistered(const char *reason, int32_t delay_ms)
 {
-	bool was_registered = (node.state == NODE_REGISTERED);
+	bool was_registered = is_joined();
 
 	PLOG("UNREGISTERED: %s", reason);
 
@@ -952,6 +1048,10 @@ static void enter_unregistered(const char *reason, int32_t delay_ms)
 	node.parent = UNASSIGNED_ADDRESS;
 	node.hop_count = 0;
 	node.candidate_count = 0;
+
+	/* Forget any cluster we were running or creating. */
+	memset(records, 0, sizeof(records));
+	memset(&new_cluster, 0, sizeof(new_cluster));
 
 	set_state(NODE_UNREGISTERED);
 
@@ -1045,8 +1145,10 @@ static void send_join_request(bool retry)
 
 	node.join_attempts++;
 
+	/* Sent to the selected parent, which either assigns the address
+	 * (cluster head) or gets a new network ID from the root. */
 	init_packet(&p, MESSAGE_TYPE_JOIN_REQUEST,
-		    UNASSIGNED_ADDRESS, ROOT_ADDRESS,
+		    UNASSIGNED_ADDRESS, node.selected.address,
 		    node.selected.address, node.join_seq);
 
 	p.parent_address = node.selected.address;
@@ -1070,8 +1172,12 @@ static void send_join_ack(void)
 	}
 #endif
 
+	/* A member acknowledges to its cluster head (= its parent).  A new
+	 * cluster head acknowledges to the root, through its router, so the
+	 * root marks the network active. */
 	init_packet(&p, MESSAGE_TYPE_JOIN_ACKNOWLEDGE,
-		    node.address, ROOT_ADDRESS,
+		    node.address,
+		    is_cluster_head() ? ROOT_ADDRESS : node.parent,
 		    node.parent, node.join_seq);
 
 	p.parent_address   = node.parent;
@@ -1148,7 +1254,8 @@ static void accept_join_response(const struct oz_packet *p)
 		return;
 	}
 
-	if (!is_node_address(p->assigned_address) || (p->hop_count == 0)) {
+	if (!is_valid_address(p->assigned_address) ||
+	    (p->assigned_address == ROOT_ADDRESS) || (p->hop_count == 0)) {
 		diag_invalid++;
 		PLOG("INVALID JOIN_RESPONSE ignored (assigned=" ADDR_FMT
 		     " hop=%u)", ADDR_ARG(p->assigned_address),
@@ -1164,11 +1271,21 @@ static void accept_join_response(const struct oz_packet *p)
 	node.next_data  = k_uptime_get() + TX_PERIOD_MS;
 	node.next_check = k_uptime_get() + PARENT_CHECK_PERIOD_MS;
 
-	set_state(NODE_REGISTERED);
+	if (NODE_ID(node.address) == HEAD_NODE_ID) {
+		/* Given N:254 by a router: we head the new network N. */
+		set_state(NODE_CLUSTERHEAD);
 
-	PLOG("REGISTERED as " ADDR_FMT " parent=" ADDR_FMT " hop=%u",
-	     ADDR_ARG(node.address), ADDR_ARG(node.parent),
-	     (unsigned int)node.hop_count);
+		PLOG("CLUSTER HEAD of new network %u as " ADDR_FMT
+		     " router(parent)=" ADDR_FMT " hop=%u",
+		     my_network(), ADDR_ARG(node.address),
+		     ADDR_ARG(node.parent), (unsigned int)node.hop_count);
+	} else {
+		set_state(NODE_REGISTERED);
+
+		PLOG("REGISTERED as " ADDR_FMT " parent=" ADDR_FMT " hop=%u",
+		     ADDR_ARG(node.address), ADDR_ARG(node.parent),
+		     (unsigned int)node.hop_count);
+	}
 
 	apply_mac_short_address(node.address);
 
@@ -1177,12 +1294,29 @@ static void accept_join_response(const struct oz_packet *p)
 
 
 /* =========================================================
- * Root: address allocation
+ * Cluster head: address allocation
+ *
+ * The root is the cluster head of network 1.  A node that joins
+ * through a router becomes the cluster head of a new network N with
+ * address N:254.  Every cluster head hands out N:1 .. N:253 to the
+ * nodes that join it directly, using the same table.
  * ========================================================= */
 
-static void root_dump_table(void)
+/* Table entry for an address in my own network, or NULL. */
+static struct address_record *record_for(uint16_t address)
 {
-	PLOG("---- ROOT ADDRESS TABLE ----");
+	if ((ADDR_NET(address) != my_network()) ||
+	    (NODE_ID(address) < FIRST_NODE_ID) ||
+	    (NODE_ID(address) > LAST_NODE_ID)) {
+		return NULL;
+	}
+
+	return &records[NODE_ID(address)];
+}
+
+static void head_dump_table(void)
+{
+	PLOG("---- CLUSTER %u ADDRESS TABLE ----", my_network());
 
 	for (int id = FIRST_NODE_ID; id <= LAST_NODE_ID; id++) {
 		const struct address_record *r = &records[id];
@@ -1201,7 +1335,7 @@ static void root_dump_table(void)
 		     (unsigned int)r->request_sequence);
 	}
 
-	PLOG("----------------------------");
+	PLOG("----------------------------------");
 }
 
 static struct address_record *find_record_by_uid(uint16_t uid)
@@ -1217,15 +1351,35 @@ static struct address_record *find_record_by_uid(uint16_t uid)
 	return NULL;
 }
 
-/* Sequential allocation starting at 1:1.  The lowest free ID is used,
+static unsigned int cluster_member_count(void)
+{
+	unsigned int count = 0;
+
+	for (int id = FIRST_NODE_ID; id <= LAST_NODE_ID; id++) {
+		if (records[id].pending || records[id].active) {
+			count++;
+		}
+	}
+
+	return count;
+}
+
+static bool cluster_is_full(void)
+{
+	return cluster_member_count() >= CLUSTER_MEMBER_LIMIT;
+}
+
+/* Sequential allocation starting at N:1.  The lowest free ID is used,
  * so released addresses are reused first.  An address stays reserved
  * while it is pending or active. */
 static struct address_record *allocate_record(uint16_t uid,
-					      uint16_t parent,
-					      uint8_t hop,
 					      uint16_t sequence)
 {
-	for (int id = FIRST_NODE_ID; id <= ADDRESS_POOL_LIMIT; id++) {
+	if (cluster_is_full()) {
+		return NULL;
+	}
+
+	for (int id = FIRST_NODE_ID; id <= LAST_NODE_ID; id++) {
 		struct address_record *r = &records[id];
 
 		if (r->pending || r->active) {
@@ -1234,9 +1388,9 @@ static struct address_record *allocate_record(uint16_t uid,
 
 		memset(r, 0, sizeof(*r));
 
-		r->address          = MAKE_ADDRESS(NETWORK_ID, id);
-		r->parent           = parent;
-		r->hop_count        = hop;
+		r->address          = MAKE_ADDRESS(my_network(), id);
+		r->parent           = node.address;
+		r->hop_count        = node.hop_count + 1;
 		r->request_sequence = sequence;
 		r->pending          = true;
 		r->active           = false;
@@ -1256,28 +1410,14 @@ static void release_record(struct address_record *r, const char *why)
 	r->active  = false;
 }
 
-static int root_send_response(uint16_t parent,
-			      uint16_t uid,
-			      uint16_t sequence,
-			      uint16_t assigned,
-			      uint8_t hop,
-			      int16_t status)
+/* JOIN_RESPONSE to a joining node one hop away.  Sent by a cluster
+ * head (member address) or by a router (new cluster head address). */
+static void send_join_response(uint16_t uid,
+			       uint16_t sequence,
+			       uint16_t assigned,
+			       int16_t status)
 {
 	struct oz_packet p;
-	uint16_t next_hop;
-
-	if (parent == ROOT_ADDRESS) {
-		/* Last hop: the joining node has no address yet. */
-		next_hop = UNASSIGNED_ADDRESS;
-	} else {
-		next_hop = route_lookup(parent);
-
-		if (next_hop == UNASSIGNED_ADDRESS) {
-			PLOG("No route to parent " ADDR_FMT
-			     ", JOIN_RESPONSE not sent", ADDR_ARG(parent));
-			return -EHOSTUNREACH;
-		}
-	}
 
 #if TEST_DROP_FIRST_JOIN_RESPONSE
 	static bool dropped;
@@ -1286,69 +1426,39 @@ static int root_send_response(uint16_t parent,
 		dropped = true;
 		PLOG("TEST: JOIN_RESPONSE for " ADDR_FMT
 		     " deliberately NOT transmitted", ADDR_ARG(assigned));
-		return 0;
+		return;
 	}
 #endif
 
 	init_packet(&p, MESSAGE_TYPE_JOIN_RESPONSE,
-		    ROOT_ADDRESS, UNASSIGNED_ADDRESS,
-		    next_hop, sequence);
+		    node.address, UNASSIGNED_ADDRESS,
+		    UNASSIGNED_ADDRESS, sequence);
 
-	p.parent_address   = parent;
+	p.parent_address   = node.address;
 	p.assigned_address = assigned;
-	p.hop_count        = hop;
+	p.hop_count        = node.hop_count + 1;
 	p.node_uid         = uid;
 	p.value            = status;
 
-	return send_packet(&p);
+	send_packet(&p);
 }
 
-static void root_handle_join_request(const struct oz_packet *p)
+static void head_handle_join_request(const struct oz_packet *p)
 {
-	struct address_record *r;
-	uint16_t parent = p->parent_address;
-	uint8_t parent_hop;
-
-	if ((p->source_address != UNASSIGNED_ADDRESS) ||
-	    (p->node_uid == 0)) {
-		diag_invalid++;
-		PLOG("INVALID JOIN_REQUEST ignored");
-		return;
-	}
-
-	/* The selected parent must be the root or an active node. */
-	if (parent == ROOT_ADDRESS) {
-		parent_hop = 0;
-	} else if (is_node_address(parent) &&
-		   records[NODE_ID(parent)].active) {
-		parent_hop = records[NODE_ID(parent)].hop_count;
-	} else {
-		PLOG("JOIN_REQUEST ignored: parent " ADDR_FMT " is not active",
-		     ADDR_ARG(parent));
-		return;
-	}
-
-	if (parent_hop >= JOIN_HOP_LIMIT) {
-		PLOG("JOIN_REQUEST ignored: parent hop limit reached");
-		return;
-	}
-
-	r = find_record_by_uid(p->node_uid);
+	struct address_record *r = find_record_by_uid(p->node_uid);
 
 	if (r != NULL) {
-		if ((r->request_sequence == p->sequence) &&
-		    (r->parent == parent)) {
-			/* Duplicate request (a retransmission always has the
-			 * same sequence AND parent): do NOT allocate again. */
+		if (r->request_sequence == p->sequence) {
+			/* Duplicate request (a retransmission has the same
+			 * sequence): do NOT allocate again. */
 			PLOG("DUPLICATE JOIN_REQUEST uid=%04X seq=%u -> "
 			     "retransmit original response for " ADDR_FMT,
 			     (unsigned int)p->node_uid,
 			     (unsigned int)p->sequence,
 			     ADDR_ARG(r->address));
 
-			root_send_response(r->parent, r->node_uid,
-					   r->request_sequence, r->address,
-					   r->hop_count, JOIN_STATUS_OK);
+			send_join_response(r->node_uid, r->request_sequence,
+					   r->address, JOIN_STATUS_OK);
 			return;
 		}
 
@@ -1357,51 +1467,44 @@ static void root_handle_join_request(const struct oz_packet *p)
 		PLOG("RE-JOIN uid=%04X keeps address " ADDR_FMT,
 		     (unsigned int)p->node_uid, ADDR_ARG(r->address));
 
-		r->parent           = parent;
-		r->hop_count        = parent_hop + 1;
 		r->request_sequence = p->sequence;
 		r->pending          = true;
 		r->active           = false;
-		r->data_seen        = false;
-		r->data_received    = 0;
-		r->data_missing     = 0;
 	} else {
-		r = allocate_record(p->node_uid, parent,
-				    parent_hop + 1, p->sequence);
+		r = allocate_record(p->node_uid, p->sequence);
 
 		if (r == NULL) {
-			PLOG("Address pool exhausted: JOIN FAILURE for uid=%04X",
+			PLOG("Cluster %u full (limit %u): JOIN FAILURE for "
+			     "uid=%04X", my_network(),
+			     (unsigned int)CLUSTER_MEMBER_LIMIT,
 			     (unsigned int)p->node_uid);
 
-			root_send_response(parent, p->node_uid, p->sequence,
-					   UNASSIGNED_ADDRESS, 0,
+			send_join_response(p->node_uid, p->sequence,
+					   UNASSIGNED_ADDRESS,
 					   JOIN_STATUS_POOL_EXHAUSTED);
 			return;
 		}
 
-		PLOG("ALLOCATED " ADDR_FMT " (pending) for uid=%04X parent="
-		     ADDR_FMT, ADDR_ARG(r->address),
-		     (unsigned int)p->node_uid, ADDR_ARG(parent));
+		PLOG("ALLOCATED " ADDR_FMT " (pending) for uid=%04X",
+		     ADDR_ARG(r->address), (unsigned int)p->node_uid);
 	}
 
 	r->retries  = 0;
 	r->deadline = k_uptime_get() + JOIN_ACK_TIMEOUT_MS;
 
-	root_send_response(r->parent, r->node_uid, r->request_sequence,
-			   r->address, r->hop_count, JOIN_STATUS_OK);
+	send_join_response(r->node_uid, r->request_sequence,
+			   r->address, JOIN_STATUS_OK);
 }
 
-static void root_handle_join_ack(const struct oz_packet *p)
+static void head_handle_join_ack(const struct oz_packet *p)
 {
-	struct address_record *r;
+	struct address_record *r = record_for(p->assigned_address);
 
-	if (!is_node_address(p->assigned_address)) {
+	if (r == NULL) {
 		diag_invalid++;
 		PLOG("INVALID JOIN_ACKNOWLEDGE ignored (bad address)");
 		return;
 	}
-
-	r = &records[NODE_ID(p->assigned_address)];
 
 	if ((r->address != p->assigned_address) ||
 	    (r->node_uid != p->node_uid) ||
@@ -1424,18 +1527,17 @@ static void root_handle_join_ack(const struct oz_packet *p)
 	     ADDR_ARG(r->address), ADDR_ARG(r->parent),
 	     (unsigned int)r->hop_count);
 
-	root_dump_table();
+	head_dump_table();
 }
 
-/* Reply to DATA from an address the root does not hold for that node.
- * Sent back one hop to the neighbour that delivered the DATA; relays
- * forward it using their learned routes. */
-static void root_send_not_registered(const struct oz_packet *data)
+/* Reply to DATA from an address this cluster head does not hold for
+ * that node.  Sent back to the neighbour that delivered the DATA. */
+static void send_not_registered(const struct oz_packet *data)
 {
 	struct oz_packet p;
 
 	init_packet(&p, MESSAGE_TYPE_JOIN_RESPONSE,
-		    ROOT_ADDRESS, data->source_address,
+		    node.address, data->source_address,
 		    data->link_source, data->sequence);
 
 	p.parent_address   = data->parent_address;
@@ -1447,30 +1549,24 @@ static void root_send_not_registered(const struct oz_packet *data)
 	send_packet(&p);
 }
 
-static void root_handle_data(const struct oz_packet *p)
+/* A cluster head checks DATA from its own members before passing it
+ * on.  Returns false if the DATA must be dropped. */
+static bool head_check_member_data(const struct oz_packet *p)
 {
-	struct address_record *r;
-	uint16_t delta;
+	struct address_record *r = record_for(p->source_address);
 
-	if (!is_node_address(p->source_address)) {
-		diag_invalid++;
-		PLOG("DATA ignored: invalid source");
-		return;
-	}
-
-	r = &records[NODE_ID(p->source_address)];
-
-	if ((!r->pending && !r->active) || (r->node_uid != p->node_uid)) {
+	if ((r == NULL) || (!r->pending && !r->active) ||
+	    (r->node_uid != p->node_uid)) {
 		/* The address is free or belongs to another node: this
-		 * sender thinks it is registered but the root disagrees
-		 * (e.g. its JOIN_ACKNOWLEDGEs were all lost and the address
-		 * was released).  Tell it to rejoin so two nodes never end
-		 * up using the same address. */
+		 * sender thinks it is registered but we disagree (e.g. its
+		 * JOIN_ACKNOWLEDGEs were all lost and the address was
+		 * released).  Tell it to rejoin so two nodes never end up
+		 * using the same address. */
 		PLOG("DATA from " ADDR_FMT " uid=%04X: address not held by "
 		     "this node -> NOT_REGISTERED",
 		     ADDR_ARG(p->source_address), (unsigned int)p->node_uid);
-		root_send_not_registered(p);
-		return;
+		send_not_registered(p);
+		return false;
 	}
 
 	if (!r->active) {
@@ -1478,15 +1574,250 @@ static void root_handle_data(const struct oz_packet *p)
 		 * the node resend its JOIN_ACKNOWLEDGE. */
 		PLOG("DATA from " ADDR_FMT " ignored: join not yet acknowledged",
 		     ADDR_ARG(p->source_address));
+		return false;
+	}
+
+	return true;
+}
+
+static void head_service_timers(int64_t now)
+{
+	for (int id = FIRST_NODE_ID; id <= LAST_NODE_ID; id++) {
+		struct address_record *r = &records[id];
+
+		if (!r->pending || (now < r->deadline)) {
+			continue;
+		}
+
+		if (r->retries < JOIN_RESPONSE_RETRIES) {
+			r->retries++;
+
+			PLOG("JOIN_ACKNOWLEDGE timeout for " ADDR_FMT
+			     ": retransmit JOIN_RESPONSE (%u/%u)",
+			     ADDR_ARG(r->address),
+			     (unsigned int)r->retries,
+			     (unsigned int)JOIN_RESPONSE_RETRIES);
+
+			send_join_response(r->node_uid, r->request_sequence,
+					   r->address, JOIN_STATUS_OK);
+
+			r->deadline = now + JOIN_ACK_TIMEOUT_MS;
+		} else {
+			release_record(r, "JOIN_ACKNOWLEDGE never arrived");
+			head_dump_table();
+		}
+	}
+}
+
+
+/* =========================================================
+ * Root: network IDs for new clusters
+ * ========================================================= */
+
+static void root_dump_networks(void)
+{
+	PLOG("---- ROOT NETWORK TABLE ----");
+	PLOG("  network 1 ACTIVE  head=1:254 (root)");
+
+	for (int id = FIRST_CHILD_NETWORK; id <= MAX_NETWORKS; id++) {
+		const struct network_record *n = &networks[id];
+
+		if (!n->pending && !n->active) {
+			continue;
+		}
+
+		PLOG("  network %d %s head=%d:%u uid=%04X router=" ADDR_FMT,
+		     id, n->active ? "ACTIVE " : "PENDING",
+		     id, (unsigned int)HEAD_NODE_ID,
+		     (unsigned int)n->head_uid, ADDR_ARG(n->router));
+	}
+
+	PLOG("----------------------------");
+}
+
+/* Network ID already given to this cluster head, or 0. */
+static int find_network_by_uid(uint16_t uid)
+{
+	for (int id = FIRST_CHILD_NETWORK; id <= MAX_NETWORKS; id++) {
+		if ((networks[id].pending || networks[id].active) &&
+		    (networks[id].head_uid == uid)) {
+			return id;
+		}
+	}
+
+	return 0;
+}
+
+/* Lowest free network ID, or 0 if none is left. */
+static int allocate_network(void)
+{
+	for (int id = FIRST_CHILD_NETWORK; id <= MAX_NETWORKS; id++) {
+		if (!networks[id].pending && !networks[id].active) {
+			return id;
+		}
+	}
+
+	return 0;
+}
+
+static void root_send_netid_response(uint16_t router,
+				     uint16_t uid,
+				     uint16_t sequence,
+				     int network_id,
+				     int16_t status)
+{
+	struct oz_packet p;
+	uint16_t next_hop = route_lookup(router);
+
+	if (next_hop == UNASSIGNED_ADDRESS) {
+		PLOG("No route to " ADDR_FMT ", NETIDRESP not sent",
+		     ADDR_ARG(router));
 		return;
 	}
 
-	if (!r->data_seen) {
-		r->data_seen     = true;
-		r->data_received = 1;
-		r->last_data_seq = p->sequence;
+	init_packet(&p, MESSAGE_TYPE_NETIDRESP,
+		    ROOT_ADDRESS, router, next_hop, sequence);
+
+	p.parent_address   = router;
+	p.assigned_address = (status == JOIN_STATUS_OK) ?
+			     MAKE_ADDRESS(network_id, HEAD_NODE_ID) :
+			     UNASSIGNED_ADDRESS;
+	p.node_uid         = uid;
+	p.value            = status;
+
+	send_packet(&p);
+}
+
+static void root_handle_netid_request(const struct oz_packet *p)
+{
+	int id;
+
+	PLOG("ROOT received NETIDREQ from " ADDR_FMT
+	     " for joining uid=%04X", ADDR_ARG(p->source_address),
+	     (unsigned int)p->node_uid);
+
+	id = find_network_by_uid(p->node_uid);
+
+	if (id != 0) {
+		/* Retransmitted request, or the same head joining again:
+		 * never hand out a second network ID. */
+		PLOG("DUPLICATE NETIDREQ for uid=%04X -> resend network %d",
+		     (unsigned int)p->node_uid, id);
 	} else {
-		delta = (uint16_t)(p->sequence - r->last_data_seq);
+		id = allocate_network();
+
+		if (id == 0) {
+			PLOG("No free network ID: NETIDREQ FAILURE for uid=%04X",
+			     (unsigned int)p->node_uid);
+			root_send_netid_response(p->source_address, p->node_uid,
+						 p->sequence, 0,
+						 JOIN_STATUS_POOL_EXHAUSTED);
+			return;
+		}
+
+		networks[id].pending  = true;
+		networks[id].active   = false;
+		networks[id].head_uid = p->node_uid;
+
+		PLOG("NETWORK %d allocated (pending) for uid=%04X, router "
+		     ADDR_FMT, id, (unsigned int)p->node_uid,
+		     ADDR_ARG(p->source_address));
+	}
+
+	networks[id].router           = p->source_address;
+	networks[id].request_sequence = p->sequence;
+
+	root_send_netid_response(p->source_address, p->node_uid,
+				 p->sequence, id, JOIN_STATUS_OK);
+}
+
+/* JOIN_ACKNOWLEDGE from a new cluster head (passed up by its router). */
+static void root_handle_network_ack(const struct oz_packet *p)
+{
+	int id = ADDR_NET(p->assigned_address);
+	struct network_record *n;
+
+	if ((id < FIRST_CHILD_NETWORK) || (id > MAX_NETWORKS)) {
+		diag_invalid++;
+		PLOG("INVALID JOIN_ACKNOWLEDGE ignored (bad network)");
+		return;
+	}
+
+	n = &networks[id];
+
+	if ((!n->pending && !n->active) || (n->head_uid != p->node_uid)) {
+		PLOG("JOIN_ACKNOWLEDGE ignored: no matching network");
+		return;
+	}
+
+	if (n->active) {
+		PLOG("Duplicate JOIN_ACKNOWLEDGE for network %d ignored", id);
+		return;
+	}
+
+	n->pending = false;
+	n->active  = true;
+
+	PLOG("NETWORK %d ACTIVE: cluster head " ADDR_FMT " via router "
+	     ADDR_FMT, id, ADDR_ARG(p->assigned_address),
+	     ADDR_ARG(n->router));
+
+	root_dump_networks();
+}
+
+
+/* =========================================================
+ * Root: sensor data collection
+ * ========================================================= */
+
+static struct data_record *find_data_record(uint16_t address)
+{
+	for (int i = 0; i < MAX_DATA_SOURCES; i++) {
+		if (data_records[i].address == address) {
+			return &data_records[i];
+		}
+	}
+
+	for (int i = 0; i < MAX_DATA_SOURCES; i++) {
+		if (data_records[i].address == 0) {
+			memset(&data_records[i], 0, sizeof(data_records[i]));
+			data_records[i].address = address;
+			return &data_records[i];
+		}
+	}
+
+	return NULL;
+}
+
+static void root_record_data(const struct oz_packet *p)
+{
+	struct data_record *d;
+	uint16_t delta;
+
+	if (!is_valid_address(p->source_address)) {
+		diag_invalid++;
+		PLOG("DATA ignored: invalid source");
+		return;
+	}
+
+	d = find_data_record(p->source_address);
+
+	if (d == NULL) {
+		PLOG("DATA from " ADDR_FMT " not counted: data table full",
+		     ADDR_ARG(p->source_address));
+		return;
+	}
+
+	if ((d->received == 0) || (d->node_uid != p->node_uid) ||
+	    (p->sequence == 1)) {
+		/* First DATA from this node, or it (re)joined and its
+		 * sequence restarted at 1. */
+		d->node_uid      = p->node_uid;
+		d->last_data_seq = p->sequence;
+		d->received      = 1;
+		d->missing       = 0;
+	} else {
+		delta = (uint16_t)(p->sequence - d->last_data_seq);
 
 		if (delta == 0) {
 			PLOG("DUPLICATE DATA from " ADDR_FMT " seq=%u ignored",
@@ -1503,55 +1834,163 @@ static void root_handle_data(const struct oz_packet *p)
 		}
 
 		if (delta > 1) {
-			r->data_missing += (uint32_t)(delta - 1);
+			d->missing += (uint32_t)(delta - 1);
 
 			PLOG("MISSING DATA from " ADDR_FMT ": seq %u..%u (%u lost)",
 			     ADDR_ARG(p->source_address),
-			     (unsigned int)(uint16_t)(r->last_data_seq + 1),
+			     (unsigned int)(uint16_t)(d->last_data_seq + 1),
 			     (unsigned int)(uint16_t)(p->sequence - 1),
 			     (unsigned int)(delta - 1));
 		}
 
-		r->last_data_seq = p->sequence;
-		r->data_received++;
+		d->last_data_seq = p->sequence;
+		d->received++;
 	}
 
 	PLOG("DATA RX from " ADDR_FMT " value=%d seq=%u via " ADDR_FMT
 	     " (received=%u missing=%u)",
 	     ADDR_ARG(p->source_address), (int)p->value,
 	     (unsigned int)p->sequence, ADDR_ARG(p->link_source),
-	     (unsigned int)r->data_received,
-	     (unsigned int)r->data_missing);
+	     (unsigned int)d->received,
+	     (unsigned int)d->missing);
 }
 
-static void root_service_timers(int64_t now)
+
+/* =========================================================
+ * Member -> router: starting a new cluster
+ *
+ * A registered node that is not a cluster head cannot hand out
+ * addresses.  When an unregistered node picks it as parent, it asks
+ * the root for a new network ID (NETIDREQ).  On the NETIDRESP it
+ * becomes a ROUTER and tells the joining node it is the cluster head
+ * N:254 of the new network.
+ * ========================================================= */
+
+static void send_netid_request(void)
 {
-	for (int id = FIRST_NODE_ID; id <= LAST_NODE_ID; id++) {
-		struct address_record *r = &records[id];
+	struct oz_packet p;
 
-		if (!r->pending || (now < r->deadline)) {
-			continue;
-		}
+	new_cluster.attempts++;
 
-		if (r->retries < ROOT_RESPONSE_RETRIES) {
-			r->retries++;
+	init_packet(&p, MESSAGE_TYPE_NETIDREQ,
+		    node.address, ROOT_ADDRESS,
+		    node.parent, new_cluster.netid_seq);
 
-			PLOG("JOIN_ACKNOWLEDGE timeout for " ADDR_FMT
-			     ": retransmit JOIN_RESPONSE (%u/%u)",
-			     ADDR_ARG(r->address),
-			     (unsigned int)r->retries,
-			     (unsigned int)ROOT_RESPONSE_RETRIES);
+	p.parent_address = node.parent;
+	p.hop_count      = node.hop_count;
+	p.node_uid       = new_cluster.head_uid;   /* the future head */
 
-			root_send_response(r->parent, r->node_uid,
-					   r->request_sequence, r->address,
-					   r->hop_count, JOIN_STATUS_OK);
+	send_packet(&p);
 
-			r->deadline = now + JOIN_ACK_TIMEOUT_MS;
-		} else {
-			release_record(r, "JOIN_ACKNOWLEDGE never arrived");
-			root_dump_table();
-		}
+	new_cluster.deadline = k_uptime_get() + NETID_TIMEOUT_MS;
+}
+
+static void member_handle_join_request(const struct oz_packet *p)
+{
+	if (new_cluster.busy && (p->node_uid != new_cluster.head_uid)) {
+		PLOG("JOIN_REQUEST from uid=%04X ignored: already serving "
+		     "uid=%04X", (unsigned int)p->node_uid,
+		     (unsigned int)new_cluster.head_uid);
+		return;
 	}
+
+	new_cluster.join_seq = p->sequence;
+
+	if (new_cluster.network_id != 0) {
+		/* Already a router for this node: the response was lost. */
+		PLOG("DUPLICATE JOIN_REQUEST uid=%04X -> resend JOIN_RESPONSE "
+		     "for network %u", (unsigned int)p->node_uid,
+		     (unsigned int)new_cluster.network_id);
+		send_join_response(new_cluster.head_uid, new_cluster.join_seq,
+				   MAKE_ADDRESS(new_cluster.network_id,
+						HEAD_NODE_ID),
+				   JOIN_STATUS_OK);
+		return;
+	}
+
+	if (new_cluster.busy) {
+		PLOG("JOIN_REQUEST uid=%04X: still waiting for NETIDRESP",
+		     (unsigned int)p->node_uid);
+		return;
+	}
+
+	new_cluster.busy     = true;
+	new_cluster.head_uid = p->node_uid;
+	new_cluster.attempts = 0;
+	node.ctrl_seq++;
+	new_cluster.netid_seq = node.ctrl_seq;
+
+	PLOG("Not a cluster head: asking root for a new network ID "
+	     "for uid=%04X", (unsigned int)p->node_uid);
+
+	send_netid_request();
+}
+
+static void new_cluster_timer(int64_t now)
+{
+	if (!new_cluster.busy || (new_cluster.network_id != 0) ||
+	    (now < new_cluster.deadline)) {
+		return;
+	}
+
+	if (new_cluster.attempts < NETID_MAX_ATTEMPTS) {
+		PLOG("NETIDRESP timeout, retransmitting NETIDREQ "
+		     "(attempt %u/%u, same seq=%u)",
+		     (unsigned int)(new_cluster.attempts + 1),
+		     (unsigned int)NETID_MAX_ATTEMPTS,
+		     (unsigned int)new_cluster.netid_seq);
+		send_netid_request();
+		return;
+	}
+
+	PLOG("NETIDRESP never arrived: new cluster abandoned");
+	memset(&new_cluster, 0, sizeof(new_cluster));
+}
+
+static void router_handle_netid_response(const struct oz_packet *p)
+{
+	if (!new_cluster.busy ||
+	    (p->node_uid != new_cluster.head_uid) ||
+	    (p->sequence != new_cluster.netid_seq)) {
+		PLOG("NETIDRESP ignored: stale or not for my request");
+		return;
+	}
+
+	if (new_cluster.network_id != 0) {
+		PLOG("Duplicate NETIDRESP ignored");
+		return;
+	}
+
+	if (p->value != JOIN_STATUS_OK) {
+		PLOG("Root has no free network ID: JOIN FAILURE for uid=%04X",
+		     (unsigned int)new_cluster.head_uid);
+		send_join_response(new_cluster.head_uid, new_cluster.join_seq,
+				   UNASSIGNED_ADDRESS,
+				   JOIN_STATUS_POOL_EXHAUSTED);
+		memset(&new_cluster, 0, sizeof(new_cluster));
+		return;
+	}
+
+	if (!is_valid_address(p->assigned_address) ||
+	    (NODE_ID(p->assigned_address) != HEAD_NODE_ID)) {
+		diag_invalid++;
+		PLOG("INVALID NETIDRESP ignored (assigned=" ADDR_FMT ")",
+		     ADDR_ARG(p->assigned_address));
+		return;
+	}
+
+	new_cluster.network_id = ADDR_NET(p->assigned_address);
+
+	set_state(NODE_ROUTER);
+
+	PLOG("ROUTER between network %u and new network %u "
+	     "(cluster head " ADDR_FMT " uid=%04X)",
+	     my_network(), (unsigned int)new_cluster.network_id,
+	     ADDR_ARG(p->assigned_address),
+	     (unsigned int)new_cluster.head_uid);
+
+	send_join_response(new_cluster.head_uid, new_cluster.join_seq,
+			   p->assigned_address, JOIN_STATUS_OK);
 }
 
 
@@ -1563,9 +2002,7 @@ static void handle_probe(const struct oz_packet *p, int16_t rssi)
 {
 	struct oz_packet hb;
 
-	/* Only registered nodes answer, and only if they can still
-	 * accept children. */
-	if (node.state != NODE_REGISTERED) {
+	if (!is_joined()) {
 		return;
 	}
 
@@ -1575,8 +2012,20 @@ static void handle_probe(const struct oz_packet *p, int16_t rssi)
 		return;
 	}
 
+	/* Only answer if we can take this node as a child. */
 	if (node.hop_count >= JOIN_HOP_LIMIT) {
 		PLOG("PROBE ignored: hop limit, cannot be a parent");
+		return;
+	}
+
+	if (is_cluster_head() && cluster_is_full()) {
+		PLOG("PROBE not answered: cluster %u is full (%u members)",
+		     my_network(), (unsigned int)CLUSTER_MEMBER_LIMIT);
+		return;
+	}
+
+	/* A router already serves one new cluster. */
+	if ((node.state == NODE_ROUTER) || new_cluster.busy) {
 		return;
 	}
 
@@ -1618,7 +2067,12 @@ static void send_heartbeat_to(uint16_t neighbour, uint16_t sequence,
 
 static void handle_heartbeat(const struct oz_packet *p, int16_t rssi)
 {
-	if (node.state == NODE_REGISTERED) {
+	if (is_joined()) {
+		/* Only parent checks are addressed to a joined node. */
+		if (p->destination_address != node.address) {
+			return;
+		}
+
 		/* From my parent: the answer to my check, it is alive. */
 		if (!IS_ROOT && (p->source_address == node.parent)) {
 			node.unanswered_checks = 0;
@@ -1626,7 +2080,7 @@ static void handle_heartbeat(const struct oz_packet *p, int16_t rssi)
 		}
 
 		/* From a child: it is checking on me, so answer. */
-		if (is_node_address(p->source_address)) {
+		if (is_valid_address(p->source_address)) {
 			send_heartbeat_to(p->source_address, p->sequence, rssi);
 		}
 		return;
@@ -1641,8 +2095,7 @@ static void handle_heartbeat(const struct oz_packet *p, int16_t rssi)
 		return;
 	}
 
-	if (!(is_node_address(p->source_address) ||
-	      (p->source_address == ROOT_ADDRESS))) {
+	if (!is_valid_address(p->source_address)) {
 		diag_invalid++;
 		PLOG("HEARTBEAT ignored: invalid source");
 		return;
@@ -1663,62 +2116,50 @@ static void handle_heartbeat(const struct oz_packet *p, int16_t rssi)
 	candidate_add(p, rssi);
 }
 
+/* The selected parent handles the request itself:
+ *   cluster head (or root) -> gives out an address in its network
+ *   plain member           -> asks the root for a new network ID */
 static void handle_join_request(const struct oz_packet *p)
 {
-	if (node.state != NODE_REGISTERED) {
+	if (!is_joined()) {
 		return;
 	}
 
-	if (p->destination_address != ROOT_ADDRESS) {
+	if ((p->source_address != UNASSIGNED_ADDRESS) ||
+	    (p->node_uid == 0) ||
+	    (p->parent_address != node.address)) {
 		diag_invalid++;
-		PLOG("JOIN_REQUEST ignored: destination is not the root");
+		PLOG("INVALID JOIN_REQUEST ignored");
 		return;
 	}
 
-	if (IS_ROOT) {
-		root_handle_join_request(p);
-		return;
+	if (is_cluster_head()) {
+		head_handle_join_request(p);
+	} else {
+		member_handle_join_request(p);
 	}
-
-	/* Relay toward the root. */
-	if (p->parent_address != node.address) {
-		diag_invalid++;
-		PLOG("JOIN_REQUEST ignored: I am not the selected parent");
-		return;
-	}
-
-	forward_packet(p, node.parent);
 }
 
 /* JOIN_RESPONSE with status NOT_REGISTERED: routed by destination
- * address toward a registered node the root does not recognise. */
+ * address toward a registered node its cluster head does not know. */
 static void handle_not_registered(const struct oz_packet *p)
 {
-	uint16_t next;
-
-	if ((node.state != NODE_REGISTERED) || IS_ROOT ||
+	if (!is_joined() || IS_ROOT ||
 	    (p->link_destination != node.address)) {
 		return;
 	}
 
 	if (p->destination_address == node.address) {
 		if (p->node_uid == node.uid) {
-			enter_unregistered("root does not hold this address "
-					   "for us (NOT_REGISTERED)", 500);
+			enter_unregistered("cluster head does not hold this "
+					   "address for us (NOT_REGISTERED)",
+					   500);
 		}
 		/* Another node with the same (stale) address: not for us. */
 		return;
 	}
 
-	next = route_lookup(p->destination_address);
-
-	if (next == UNASSIGNED_ADDRESS) {
-		PLOG("NOT_REGISTERED dropped: no route to " ADDR_FMT,
-		     ADDR_ARG(p->destination_address));
-		return;
-	}
-
-	forward_packet(p, next);
+	forward_down(p);
 }
 
 static void handle_join_response(const struct oz_packet *p)
@@ -1728,83 +2169,104 @@ static void handle_join_response(const struct oz_packet *p)
 		return;
 	}
 
-	/* (a) Final hop: addressed to a joining node (identified by UID). */
-	if (p->link_destination == UNASSIGNED_ADDRESS) {
-		if (p->node_uid != node.uid) {
-			return;
-		}
-
-		if (node.state == NODE_WAITING_FOR_JOIN_RESPONSE) {
-			if ((p->sequence != node.join_seq) ||
-			    (p->parent_address != node.selected.address)) {
-				PLOG("JOIN_RESPONSE ignored: stale sequence "
-				     "or wrong parent");
-				return;
-			}
-
-			accept_join_response(p);
-
-		} else if ((node.state == NODE_REGISTERED) && !IS_ROOT &&
-			   (p->sequence == node.join_seq) &&
-			   (p->assigned_address == node.address)) {
-			PLOG("DUPLICATE JOIN_RESPONSE -> resend "
-			     "JOIN_ACKNOWLEDGE");
-			send_join_ack();
-		}
-
+	/* Always sent one hop, to a joining node identified by UID. */
+	if ((p->link_destination != UNASSIGNED_ADDRESS) ||
+	    (p->node_uid != node.uid)) {
 		return;
 	}
 
-	/* (b) Intermediate hop on the way down. */
-	if ((node.state != NODE_REGISTERED) || IS_ROOT ||
-	    (p->link_destination != node.address)) {
-		return;
-	}
-
-	if (p->parent_address == node.address) {
-		/* I am the selected parent: hand it to the joining node. */
-		forward_packet(p, UNASSIGNED_ADDRESS);
-	} else {
-		uint16_t next = route_lookup(p->parent_address);
-
-		if (next == UNASSIGNED_ADDRESS) {
-			PLOG("JOIN_RESPONSE dropped: no route to " ADDR_FMT,
-			     ADDR_ARG(p->parent_address));
+	if (node.state == NODE_WAITING_FOR_JOIN_RESPONSE) {
+		if ((p->sequence != node.join_seq) ||
+		    (p->parent_address != node.selected.address)) {
+			PLOG("JOIN_RESPONSE ignored: stale sequence "
+			     "or wrong parent");
 			return;
 		}
 
-		forward_packet(p, next);
+		accept_join_response(p);
+
+	} else if (is_joined() && !IS_ROOT &&
+		   (p->sequence == node.join_seq) &&
+		   (p->assigned_address == node.address)) {
+		PLOG("DUPLICATE JOIN_RESPONSE -> resend JOIN_ACKNOWLEDGE");
+		send_join_ack();
 	}
 }
 
 static void handle_join_ack(const struct oz_packet *p)
 {
-	if (node.state != NODE_REGISTERED) {
+	if (!is_joined()) {
 		return;
 	}
 
 	route_learn(p->source_address, p->link_source);
 
-	if (IS_ROOT) {
-		root_handle_join_ack(p);
-	} else {
+	/* Not for me: a router passing a new cluster head's ACK up to
+	 * the root. */
+	if (!IS_ROOT && (p->destination_address != node.address)) {
 		forward_packet(p, node.parent);
+		return;
+	}
+
+	if (IS_ROOT && (NODE_ID(p->assigned_address) == HEAD_NODE_ID)) {
+		root_handle_network_ack(p);
+	} else if (is_cluster_head()) {
+		head_handle_join_ack(p);
 	}
 }
 
 static void handle_data(const struct oz_packet *p)
 {
-	if (node.state != NODE_REGISTERED) {
+	if (!is_joined()) {
+		return;
+	}
+
+	route_learn(p->source_address, p->link_source);
+
+	/* The cluster head of the sender's network checks it is a
+	 * known member. */
+	if (is_cluster_head() &&
+	    (ADDR_NET(p->source_address) == my_network()) &&
+	    !head_check_member_data(p)) {
+		return;
+	}
+
+	if (IS_ROOT) {
+		root_record_data(p);
+	} else {
+		forward_packet(p, node.parent);
+	}
+}
+
+/* NETIDREQ travels up to the root; every hop learns the way back. */
+static void handle_netid_request(const struct oz_packet *p)
+{
+	if (!is_joined()) {
 		return;
 	}
 
 	route_learn(p->source_address, p->link_source);
 
 	if (IS_ROOT) {
-		root_handle_data(p);
+		root_handle_netid_request(p);
 	} else {
 		forward_packet(p, node.parent);
 	}
+}
+
+/* NETIDRESP travels down to the requesting member (future router). */
+static void handle_netid_response(const struct oz_packet *p)
+{
+	if (!is_joined() || IS_ROOT) {
+		return;
+	}
+
+	if (p->destination_address == node.address) {
+		router_handle_netid_response(p);
+		return;
+	}
+
+	forward_down(p);
 }
 
 
@@ -1845,7 +2307,6 @@ static void packet_receive_callback(
 
 	source = net_pkt_lladdr_src(pkt);
 	if ((source != NULL) &&
-	    (source->addr != NULL) &&
 	    (source->len == IEEE802154_SHORT_ADDR_LENGTH)) {
 		frame.mac_source = sys_get_be16(source->addr);
 	}
@@ -1945,7 +2406,7 @@ static int create_receive_context(void)
  * layer) are traced and processed. */
 static bool frame_is_relevant(const struct oz_packet *p)
 {
-	bool registered = (node.state == NODE_REGISTERED);
+	bool registered = is_joined();
 
 	if (p->link_destination == BROADCAST_ADDRESS) {
 		return registered;                  /* PROBE */
@@ -2007,9 +2468,11 @@ static void process_frame(const struct received_frame *frame)
 		break;
 
 	case MESSAGE_TYPE_NETIDREQ:
+		handle_netid_request(&p);
+		break;
+
 	case MESSAGE_TYPE_NETIDRESP:
-		PLOG("%s ignored: multiple network IDs not supported "
-		     "(root network only)", type_name(p.message_type));
+		handle_netid_response(&p);
 		break;
 
 	default:
@@ -2045,12 +2508,50 @@ static void send_invalid_test_packets(void)
 }
 #endif
 
+/* Parent check and sensor data: every joined node except the root. */
+static void joined_node_timers(int64_t now)
+{
+	if (now >= node.next_check) {
+		if (node.unanswered_checks >= PARENT_LOSS_LIMIT) {
+			PLOG("PARENT LOST: " ADDR_FMT " did not answer "
+			     "the last %u checks",
+			     ADDR_ARG(node.parent),
+			     (unsigned int)PARENT_LOSS_LIMIT);
+			enter_unregistered("parent lost, rejoining", 0);
+			return;
+		}
+
+		node.next_check = now + PARENT_CHECK_PERIOD_MS;
+		node.ctrl_seq++;
+		send_heartbeat_to(node.parent, node.ctrl_seq,
+				  IEEE802154_MAC_RSSI_DBM_UNDEFINED);
+		node.unanswered_checks++;
+	}
+
+	if (now >= node.next_data) {
+		node.next_data = now + TX_PERIOD_MS;
+		send_sensor_data();
+
+#if TEST_SEND_INVALID_PACKETS
+		static bool invalid_sent;
+
+		if (!invalid_sent && (node.data_seq == 3)) {
+			invalid_sent = true;
+			send_invalid_test_packets();
+		}
+#endif
+	}
+}
+
 static void service_timers(void)
 {
 	int64_t now = k_uptime_get();
 
+	if (is_cluster_head()) {
+		head_service_timers(now);
+	}
+
 	if (IS_ROOT) {
-		root_service_timers(now);
 		return;
 	}
 
@@ -2074,36 +2575,13 @@ static void service_timers(void)
 		break;
 
 	case NODE_REGISTERED:
-		if (now >= node.next_check) {
-			if (node.unanswered_checks >= PARENT_LOSS_LIMIT) {
-				PLOG("PARENT LOST: " ADDR_FMT " did not answer "
-				     "the last %u checks",
-				     ADDR_ARG(node.parent),
-				     (unsigned int)PARENT_LOSS_LIMIT);
-				enter_unregistered("parent lost, rejoining", 0);
-				break;
-			}
+		new_cluster_timer(now);
+		joined_node_timers(now);
+		break;
 
-			node.next_check = now + PARENT_CHECK_PERIOD_MS;
-			node.ctrl_seq++;
-			send_heartbeat_to(node.parent, node.ctrl_seq,
-					  IEEE802154_MAC_RSSI_DBM_UNDEFINED);
-			node.unanswered_checks++;
-		}
-
-		if (now >= node.next_data) {
-			node.next_data = now + TX_PERIOD_MS;
-			send_sensor_data();
-
-#if TEST_SEND_INVALID_PACKETS
-			static bool invalid_sent;
-
-			if (!invalid_sent && (node.data_seq == 3)) {
-				invalid_sent = true;
-				send_invalid_test_packets();
-			}
-#endif
-		}
+	case NODE_CLUSTERHEAD:
+	case NODE_ROUTER:
+		joined_node_timers(now);
 		break;
 	}
 }
@@ -2118,14 +2596,18 @@ static void node_init(void)
 	memset(&node, 0, sizeof(node));
 	memset(records, 0, sizeof(records));
 	memset(routes, 0, sizeof(routes));
+	memset(networks, 0, sizeof(networks));
+	memset(data_records, 0, sizeof(data_records));
+	memset(&new_cluster, 0, sizeof(new_cluster));
 
 	node.uid = make_node_uid();
 
 #if NODE_ROLE == ROLE_ROOT
+	/* The root is the cluster head of network 1. */
 	node.address   = ROOT_ADDRESS;
 	node.parent    = UNASSIGNED_ADDRESS;   /* the root has no parent */
 	node.hop_count = 0;
-	node.state     = NODE_REGISTERED;
+	node.state     = NODE_CLUSTERHEAD;
 
 	PLOG("Root starts with address " ADDR_FMT " (state=%s)",
 	     ADDR_ARG(node.address), state_name(node.state));
