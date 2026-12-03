@@ -4,440 +4,284 @@ COMPE 662 · nRF52840 (OzturkLab board) · nRF Connect SDK 3.4 / Zephyr 4.4
 
 ## 1. Overview
 
-One root node with the fixed address `1:254` assigns addresses to nodes that
-join the network. Every other node starts unregistered and joins through:
+The root has the fixed address `1:254`. Every other node starts unregistered
+and joins through:
 
 ```
 PROBE -> HEARTBEAT -> JOIN_REQUEST -> JOIN_RESPONSE -> JOIN_ACKNOWLEDGE
 ```
 
-Once registered, a node sends a `DATA` message every second. The value is a
-sequential number. Data travels up the tree, so a node more than one hop away
-is relayed by its ancestors. The root counts each node's received and missing
-packets and logs every gap.
+A registered node sends `DATA` (a sequence number) to the root every second,
+relayed up the tree. The root logs every missing packet.
 
-All code is in `src/main.c`. Root and node images are built from the same
-source.
+The network is a **cluster tree**. The root is the cluster head of network 1.
+When a plain member is chosen as parent, it asks the root for a new network ID
+(`NETIDREQ` / `NETIDRESP`), becomes a **ROUTER**, and the joining node becomes
+the **CLUSTERHEAD** `N:254` of the new network N.
 
-## 2. Building
+All code is in `src/main.c`. Set `#define NODE_ROLE` to `ROLE_ROOT` or
+`ROLE_NODE`, then build with `west build -b OzturkLab/nrf52840 -p`. All nodes
+run the same image. Before it has an address, a node is identified by its
+**UID**, a 16-bit hash of the chip's factory ID. Radio: channel 14, PAN
+`0x1234`, 0 dBm.
 
-| Image | Setting in `src/main.c` | Command |
-|-------|-------------------------|---------|
-| Root | `#define NODE_ROLE ROLE_ROOT` | `west build -b OzturkLab/nrf52840 -p -d build_root` |
-| Node | `#define NODE_ROLE ROLE_NODE` | `west build -b OzturkLab/nrf52840 -p -d build_node` |
+## 2. Addressing
 
-Every node runs the same image. No node address is compiled in. A node is
-identified before it has an address by its **UID**, a 16-bit hash of the
-nRF52840 factory device ID (`hwinfo_get_device_id`).
+| Address | Meaning |
+|---------|---------|
+| `1:254` (`0x01FE`) | Root, cluster head of network 1 |
+| `N:254` (N = 2–8) | Cluster head of network N (network ID from the root) |
+| `N:1` – `N:253` | Members, assigned by the cluster head of network N |
+| `255:255` (`0xFFFF`) | Broadcast |
+| `255:254` (`0xFFFE`) | Unassigned (joining) node |
 
-Radio settings, identical on all boards:
+**Zephyr assumption:** all frames are MAC broadcast. The per-hop address is
+in the application header (`link_source`, `link_destination`), and nodes drop
+frames not meant for them. An unregistered node has no address the radio
+could filter on, so this is needed for joining. The cost is no MAC ACKs, so
+reliability comes from application timers. After joining, a node also sets
+its MAC short address to its assigned address.
 
-| Setting | Value |
-|---------|-------|
-| Channel | 15 |
-| PAN ID | `0x1234` |
-| TX power | 0 dBm |
+## 3. Message format
 
-## 3. Addressing
-
-| Address | Hex | Meaning |
-|---------|-----|---------|
-| `1:254` | `0x01FE` | Root (fixed) |
-| `1:1` – `1:253` | `0x0101` – `0x01FD` | Assigned by the root |
-| `255:255` | `0xFFFF` | Broadcast |
-| `255:254` | `0xFFFE` | Unassigned node |
-| `1:0` | `0x0100` | Reserved, never assigned |
-
-### Zephyr address configuration (assumption)
-
-- **All frames are MAC broadcast** (destination `0xFFFF`). Per-hop
-  addressing is carried in the application header (`link_source`,
-  `link_destination`), and a node drops frames not addressed to it at the
-  application layer.
-  - An unregistered node has no address the radio could filter on, so the
-    join protocol cannot rely on hardware address filtering.
-  - The trade-off is that there are no MAC-level ACKs or retries. Reliability
-    comes entirely from the application timers (section 8).
-- **The root sets its short address to `0x01FE` at start-up.** A node starts
-  with short address `0xFFFF` (not associated), so its frames carry its
-  EUI-64 as the MAC source.
-- **After joining, a node writes its assigned address into the MAC short
-  address** (`APPLY_MAC_SHORT_ADDRESS`). Wireshark then shows the assigned
-  address as the MAC source. If Zephyr refuses the change, a warning is
-  printed and the protocol still works.
-
-## 4. Message format
-
-Every message is a fixed 23-byte payload. Multi-byte fields are little endian.
+23 bytes, little endian.
 
 | Offset | Size | Field | Purpose |
 |--------|------|-------|---------|
-| 0 | 2 | Signature | `"OZ"`, identifies an application packet |
-| 2 | 1 | Protocol version | `1`; other versions are rejected |
-| 3 | 1 | Message type | 1–8, see below |
-| 4 | 2 | Source address | Originator of the message |
-| 6 | 2 | Destination address | Final application destination |
-| 8 | 2 | Link source | Node that transmitted this hop |
-| 10 | 2 | Link destination | Next hop; `255:254` = the joining node, `255:255` = everyone |
-| 12 | 2 | Parent address | Selected or current parent |
-| 14 | 2 | Assigned address | Address supplied by the root |
+| 0 | 2 | Signature | `"OZ"` |
+| 2 | 1 | Version | `1` |
+| 3 | 1 | Message type | 1–8 |
+| 4 | 2 | Source | Originator |
+| 6 | 2 | Destination | Final destination |
+| 8 | 2 | Link source | Sender of this hop |
+| 10 | 2 | Link destination | Next hop |
+| 12 | 2 | Parent | Selected or current parent |
+| 14 | 2 | Assigned address | Address being given out |
 | 16 | 1 | Hop count | Distance from the root (root = 0) |
-| 17 | 2 | Sequence number | Duplicate detection and tracking |
-| 19 | 2 | Node UID | Identifies a node, in particular before it has an address |
-| 21 | 2 | Value | Signed. HEARTBEAT: RSSI of the probe (dBm). JOIN_RESPONSE: status. DATA: sensor value |
+| 17 | 2 | Sequence | Duplicate detection |
+| 19 | 2 | Node UID | Identifies a node before it has an address |
+| 21 | 2 | Value | HEARTBEAT: RSSI. JOIN_RESPONSE / NETIDRESP: status. DATA: value |
 
-### Message types
+| Type | # | From → To | Notes |
+|------|---|-----------|-------|
+| PROBE | 1 | joiner → broadcast | seq, UID |
+| HEARTBEAT | 2 | responder → joiner, or child ↔ parent | probe reply: hop, parent, probe RSSI, echoed seq/UID. Also used for parent checks (§5.3) |
+| JOIN_REQUEST | 3 | joiner → selected parent | one hop |
+| JOIN_RESPONSE | 4 | cluster head / router → joiner | one hop; assigned address, status, echoed seq/UID |
+| JOIN_ACKNOWLEDGE | 5 | new node → its cluster head | a new cluster head acks to the root, via its router |
+| DATA | 6 | node → root | relayed up |
+| NETIDREQ | 7 | member → root | UID = the joiner's UID |
+| NETIDRESP | 8 | root → member | assigned = `N:254`, status |
 
-| Type | Value | Source | Destination | Link destination | Key fields |
-|------|-------|--------|-------------|------------------|------------|
-| PROBE | 1 | `255:254` | `255:255` | `255:255` | seq, UID |
-| HEARTBEAT | 2 | responder | `255:254` | `255:254` | parent, hop, value = probe RSSI, UID and seq echoed from the probe |
-| JOIN_REQUEST | 3 | `255:254` | `1:254` | selected parent, then each parent up the tree | parent = selected parent, seq, UID |
-| JOIN_RESPONSE | 4 | `1:254` | `255:254` | down the tree to the selected parent, then `255:254` | assigned, parent, hop, status, seq echoed from the request, UID |
-| JOIN_ACKNOWLEDGE | 5 | assigned address | `1:254` | parent, relayed up | assigned, parent, hop, seq = join seq |
-| DATA | 6 | node | `1:254` | parent, relayed up | seq, value = seq |
-| NETIDREQ / NETIDRESP | 7 / 8 | – | – | – | Defined but not used. Only the root network exists; received ones are logged and ignored |
+**Status:** 0 = OK, 1 = POOL_EXHAUSTED (cluster or network IDs full),
+2 = NOT_REGISTERED (the cluster head doesn't know this address/UID: rejoin).
 
-**JOIN_RESPONSE status:**
+**Validation:** frames with the wrong length, signature, version or type are
+dropped and logged as `INVALID packet ignored: <reason>`. Handlers also drop
+meaningless packets, such as a PROBE not from `255:254`.
 
-| Value | Name | Meaning |
-|-------|------|---------|
-| 0 | OK | Address assigned |
-| 1 | POOL_EXHAUSTED | Join failure: no free address |
-| 2 | NOT_REGISTERED | The root received DATA from an address it does not hold for that UID. The node must return to UNREGISTERED and rejoin (section 7.2). Destination = the stale address. |
-
-### Validation
-
-`deserialize_packet()` rejects a frame and logs `INVALID packet ignored:
-<reason>` with a running counter if any of these hold:
-- the length is not 23 bytes,
-- the signature is not `"OZ"`,
-- the protocol version is not 1,
-- the message type is not 1–8.
-
-Handlers also reject well-formed but meaningless packets, and log each case.
-For example: a PROBE whose source is not `255:254`, a JOIN_REQUEST whose UID
-is 0, or a JOIN_RESPONSE that assigns an out-of-range address.
-
-## 5. Node state machine
+## 4. Node state machine
 
 ```
-                 boot (200–900 ms stagger by UID)
-                 join failed / rejected / NOT_REGISTERED
+            boot / join failed / NOT_REGISTERED / parent lost
                               |
                               v
                      +----------------+
-                     |  UNREGISTERED  |  no address, sends nothing
+                     |  UNREGISTERED  |  waits for a back-off
                      +----------------+
-                              | back-off expired
                               v
-                     +----------------+   no eligible HEARTBEAT within
-            +------->|    PROBING     |---+ 1.5 s: send a new PROBE
-            |        +----------------+<--+ (new seq)
-            |                 | 1.5 s window over, >= 1 candidate:
-            |                 | select parent, send JOIN_REQUEST
-            |                 v
-            |  +-------------------------------+   no response in 2.5 s:
-            |  |  WAITING_FOR_JOIN_RESPONSE    |---+ resend JOIN_REQUEST
-            |  +-------------------------------+<--+ (same seq, 3 sends total)
-            |        |                    |
-            |        | JOIN_RESPONSE OK   | 3 sends unanswered (0.5 s back-off)
-            |        |                    | or status POOL_EXHAUSTED (3 s back-off)
-            |        v                    +----------> UNREGISTERED
-            |  +----------------+
-            |  |   REGISTERED   |  set MAC short address, send JOIN_ACKNOWLEDGE,
-            |  +----------------+  DATA every 1 s, answer PROBEs, relay for children
-            |        |
-            |        | NOT_REGISTERED from root (0.5 s back-off)
-            +--------+---------------------------------> UNREGISTERED
+                     +----------------+   no HEARTBEAT in 1.5 s:
+                     |    PROBING     |---+ probe again
+                     +----------------+<--+
+                              | pick best parent, send JOIN_REQUEST
+                              v
+               +-----------------------------+   no reply in 2.5 s: resend
+               |  WAITING_FOR_JOIN_RESPONSE  |   (3 sends, then UNREGISTERED)
+               +-----------------------------+
+                 | got N:1..253      | got N:254
+                 v                   v
+          +------------+      +-------------+
+          | REGISTERED |      | CLUSTERHEAD |  gives out N:1..253
+          +------------+      +-------------+
+                 | JOIN_REQUEST + NETIDRESP
+                 v
+          +------------+
+          |   ROUTER   |  links the new cluster to its parent
+          +------------+
 ```
 
 | State | Behaviour |
 |-------|-----------|
-| UNREGISTERED | Address `255:254`. Sends nothing and waits for a back-off timer. |
-| PROBING | Broadcasts a PROBE, then collects HEARTBEATs for 1.5 s. Probes again if none was eligible. |
-| WAITING_FOR_JOIN_RESPONSE | Waits 2.5 s per attempt, up to 3 attempts with the same sequence number. |
-| REGISTERED | Has an address, a parent and a hop count. Sends DATA every 1 s, answers PROBEs, relays JOIN_REQUEST / JOIN_RESPONSE / JOIN_ACKNOWLEDGE / DATA for its subtree. |
+| UNREGISTERED | Address `255:254`. Sends nothing. |
+| PROBING | Sends PROBE, collects HEARTBEATs for 1.5 s. |
+| WAITING_FOR_JOIN_RESPONSE | 3 attempts of 2.5 s, same sequence number. |
+| REGISTERED | Sends DATA every 1 s, checks its parent every 5 s, answers probes. |
+| CLUSTERHEAD | Like REGISTERED, and allocates addresses in its network. The root starts here. |
+| ROUTER | Like REGISTERED, relays for one new cluster, no longer answers probes. |
 
-The root starts directly in REGISTERED with address `1:254` and hop count 0.
+## 5. Protocol behaviour
 
-## 6. Discovery and parent selection
+### 5.1 Discovery and parent selection
 
-**Heartbeat.** A registered node that hears a PROBE replies with a HEARTBEAT
-containing:
-- its own address, parent and hop count,
-- the RSSI it measured on the PROBE,
-- the prober's UID and probe sequence number, echoed back.
+A registered node answers a PROBE with a HEARTBEAT, unless it is at the hop
+limit (4), is a full cluster head, or is a router. Replies are delayed by
+`(address & 7) × 4` ms to reduce collisions.
 
-A node does not answer if its hop count is already at the limit (4), because
-it cannot accept children. A non-root responder waits `(address & 7) × 4` ms
-before answering, so heartbeats from several neighbours are less likely to
-collide.
+The joiner keeps replies that match its current probe (UID and sequence), up
+to 8, and picks the parent with:
+1. the lowest hop count,
+2. then the strongest RSSI (measured by the parent on our probe),
+3. then the lowest address.
 
-**Acceptance.** The prober keeps a HEARTBEAT only if all of these hold:
-- it is still PROBING,
-- the UID and sequence number match its current probe (late replies to old
-  probes and replies to other nodes' probes are ignored),
-- the source is the root or a valid node address,
-- the hop count is below 4.
+### 5.2 Routing
 
-Up to 8 candidates are kept.
+- **Join is one hop:** JOIN_REQUEST goes to the parent, and the JOIN_RESPONSE
+  comes straight back.
+- **Up:** DATA, NETIDREQ and a new head's JOIN_ACKNOWLEDGE go parent by
+  parent to the root.
+- **Down:** every relay records "X is reached via neighbour N" from upward
+  traffic (32 entries). NETIDRESP and NOT_REGISTERED follow these routes.
 
-**Selection policy** (`candidate_better()`):
-1. Lowest hop count.
-2. Strongest RSSI. This is the RSSI the parent measured on our probe; if that
-   is unavailable, the RSSI we measured on the heartbeat. Unknown RSSI ranks
-   last.
-3. Lowest address.
+### 5.3 Parent loss
 
-## 7. Routing
+Every 5 s a child sends a HEARTBEAT check to its parent, and the parent
+answers. After 3 missed answers (about 15 s), the child logs `PARENT LOST`
+and rejoins. Its cluster head recognises its UID and gives back the same
+address.
 
-- **Upward:** JOIN_REQUEST, JOIN_ACKNOWLEDGE and DATA are sent to the node's
-  parent. Each relay forwards them to its own parent until they reach the
-  root.
-- **Downward:** when JOIN_ACKNOWLEDGE or DATA from node X arrives through
-  neighbour N, every relay and the root record "X is reached via N" (32-entry
-  table, oldest entry replaced).
-- **JOIN_RESPONSE delivery:** the root sends the response toward the selected
-  parent, using the learned route if the parent is not the root itself. The
-  selected parent then rebroadcasts it with link destination `255:254`. The
-  joining node accepts it only if the UID, the sequence number and the
-  selected parent all match.
+### 5.4 New clusters
 
-### 7.2 Recovering a node the root does not know
+1. Node X probes. The full root stays silent, and member M answers.
+2. X sends JOIN_REQUEST to M.
+3. M sends NETIDREQ to the root.
+4. The root reserves the lowest free network ID N (2–8) for X's UID and
+   replies with NETIDRESP (`N:254`).
+5. M becomes ROUTER and sends JOIN_RESPONSE `N:254` to X.
+6. X becomes CLUSTERHEAD and acks to the root through M. The root marks
+   network N active.
+7. Later nodes that join X get `N:1`, `N:2`, ….
 
-If DATA arrives from an address that is free, or held by a different UID,
-the root replies with a JOIN_RESPONSE with status NOT_REGISTERED. The reply
-goes back the way the DATA came, and relays forward it by destination
-address. The node with that address *and* UID returns to UNREGISTERED and
-rejoins.
+### 5.5 Address allocation (every cluster head)
 
-This covers two cases:
-- **Every JOIN_ACKNOWLEDGE was lost.** The node is REGISTERED, but the root
-  released the address. Without this rule the root could give the same
-  address to another node.
-- **The root rebooted** and lost its table.
+On JOIN_REQUEST:
+- **Same UID, same sequence:** a duplicate, so the original response is resent.
+- **Same UID, new sequence:** a rejoin, so the node keeps its address.
+- **New UID:** the lowest free ID is reserved as *pending*, or POOL_EXHAUSTED
+  if the cluster is full.
 
-## 8. Root address allocation
+The record becomes *active* on JOIN_ACKNOWLEDGE. Without one, JOIN_RESPONSE is
+resent every 3 s, 3 times, and then the address is released. Requests are
+handled one at a time, so simultaneous joins always get different addresses,
+and each node only accepts the response with its own UID.
 
-The table holds one `address_record` per node ID `1:1`–`1:253`:
+If DATA arrives from an address the cluster head doesn't hold for that UID
+(lost ACK, or a rebooted head), it replies NOT_REGISTERED and the node rejoins.
 
-| Field | Use |
-|-------|-----|
-| `address`, `parent`, `hop_count`, `request_sequence`, `pending`, `active` | As required by the assignment |
-| `node_uid` | Which node owns the record |
-| `deadline`, `retries` | JOIN_ACKNOWLEDGE timer and JOIN_RESPONSE retransmissions |
-| `data_seen`, `last_data_seq`, `data_received`, `data_missing` | Data-loss statistics |
+The root tracks the last DATA sequence of every node and logs gaps
+(`MISSING DATA`), duplicates and out-of-order packets.
 
-**On JOIN_REQUEST:**
-1. **Check the parent.** It must be the root or an *active* node with hop
-   count below 4. Otherwise there is no route back, so the request is ignored.
-2. **Same UID, same sequence and same parent** → a duplicate. The original
-   JOIN_RESPONSE is retransmitted. No new allocation.
-3. **Same UID, anything else** → the node is joining again (for example after
-   a reboot). It keeps its address. Parent, hop count and sequence are
-   updated, and the record returns to *pending*.
-4. **Unknown UID** → the **lowest free** ID, starting at `1:1`, is reserved
-   as *pending*. If none is free, the root replies with status
-   POOL_EXHAUSTED.
-
-To test pool exhaustion, lower `ADDRESS_POOL_LIMIT`.
-
-**After a JOIN_RESPONSE:**
-
-| Event | Result |
-|-------|--------|
-| JOIN_ACKNOWLEDGE received (address, UID and sequence match) | Record becomes *active*, and the table is printed |
-| No acknowledgement for 3 s | JOIN_RESPONSE resent, up to 3 times |
-| Still none | Address explicitly **released**, and can be reused by the next request |
-
-**Simultaneous joins.**
-- The radio callback only queues frames. The main thread handles them one at
-  a time, so each address is reserved before the next request is looked at.
-  Two requests arriving together therefore always get different addresses.
-- The UID in each response makes sure each node only accepts its own
-  response.
-- Nodes powered on together also stagger their first probe by UID.
-
-**Missing data.** For each active node the root tracks the last DATA
-sequence number:
-- A gap logs `MISSING DATA ... seq a..b (n lost)`.
-- A repeated sequence number is logged as a duplicate.
-- An older sequence number is logged as out of order.
-
-## 9. Reliability summary
+### 5.6 Reliability summary
 
 | Situation | Behaviour |
 |-----------|-----------|
-| No HEARTBEAT | New PROBE every 1.5 s, indefinitely. With no root, the node keeps probing and never registers. |
-| JOIN_RESPONSE lost | JOIN_REQUEST resent with the same sequence after 2.5 s. After 3 sends, back to UNREGISTERED. |
-| Duplicate JOIN_REQUEST | Original response resent. No second allocation. |
-| JOIN_ACKNOWLEDGE lost | Root resends JOIN_RESPONSE. A registered node answering a duplicate response resends its ACK. After 3 retries the root releases the address. |
-| ACK never got through, node still sending DATA | Root replies NOT_REGISTERED, and the node rejoins (section 7.2). |
-| Duplicate JOIN_ACKNOWLEDGE | Logged and ignored. |
-| Node reboots | Its sequence counter starts at a random value, so its new request is not mistaken for a duplicate. The root keeps its old address (same UID). |
-| Missing or duplicate DATA | Root logs the gap or the duplicate. |
-| Invalid packet | Ignored, with a diagnostic and a counter. |
+| No HEARTBEAT | Probe again every 1.5 s |
+| JOIN_RESPONSE lost | JOIN_REQUEST resent (same seq), 3 times |
+| Duplicate JOIN_REQUEST / NETIDREQ | Same response resent, no new allocation |
+| NETIDRESP lost | NETIDREQ resent every 2 s, 3 times |
+| JOIN_ACKNOWLEDGE lost | JOIN_RESPONSE resent; the node re-acks. Then released and NOT_REGISTERED |
+| Node reboots | Random starting sequence; keeps its address (same UID) |
+| Parent lost | Rejoin after 3 missed checks |
+| Invalid packet | Dropped and logged |
 
-Every control message carries a sequence number:
-- PROBE and JOIN_REQUEST use the node's control counter.
-- HEARTBEAT and JOIN_RESPONSE echo the sequence of the message they answer.
-- JOIN_ACKNOWLEDGE carries the join sequence.
+## 6. Test cases
 
-## 10. Test cases
+Test switches are `#define TEST_*` near the top of `src/main.c`.
 
-Test switches are `#define`s near the top of `src/main.c`. Set one to 1 in the
-image named.
-
-| # | Test | Setup | Expected log evidence |
-|---|------|-------|-----------------------|
-| 1 | Single-node join | Root + 1 node | Node: `TX PROBE` → `RX HEARTBEAT` → `PARENT SELECTED 1:254` → `TX JOIN_REQUEST` → `RX JOIN_RESPONSE assigned=1:1` → `REGISTERED as 1:1` → `TX JOIN_ACKNOWLEDGE`. Root: `ALLOCATED 1:1 (pending)` → `NODE ACTIVE 1:1` |
-| 2 | Multiple nodes | Root + 3 nodes | Root table lists `1:1`, `1:2`, `1:3`, all ACTIVE, with different UIDs |
-| 3 | Simultaneous join | Reset two nodes at the same moment | Root logs two `ALLOCATED` lines with different addresses; both nodes register |
-| 4 | Lost response | Root: `TEST_DROP_FIRST_JOIN_RESPONSE 1` | Root: `TEST: JOIN_RESPONSE ... NOT transmitted`. Node: `JOIN_RESPONSE timeout, retransmitting JOIN_REQUEST (attempt 2/3, same seq=N)` |
-| 5 | Duplicate request | Same as test 4 | Root: `DUPLICATE JOIN_REQUEST uid=... seq=N -> retransmit original response for 1:1`. No second `ALLOCATED` |
-| 6 | No root | Nodes only | Repeated `No HEARTBEAT received, re-probing`; state never leaves PROBING |
-| 7 | Invalid packet | Node: `TEST_SEND_INVALID_PACKETS 1` | Root: `INVALID packet ignored: bad signature`, then `... bad protocol version` |
-| 8 | Data forwarding | Node A joins normally; node B built with `TEST_IGNORE_ROOT_HEARTBEAT 1` | B: `PARENT SELECTED 1:1`. A: `FORWARD DATA (src=1:2) via 1:254`. Root: `DATA RX from 1:2 ... via 1:1` |
+| # | Test | Setup | Expected log |
+|---|------|-------|--------------|
+| 1 | Single join | Root + 1 node | Node: `TX PROBE` → `PARENT SELECTED 1:254` → `TX JOIN_REQUEST` → `REGISTERED as 1:1`. Root: `ALLOCATED 1:1 (pending)` → `NODE ACTIVE 1:1` |
+| 2 | Multiple nodes | Root + 3 nodes | Root table: `1:1`, `1:2`, `1:3` ACTIVE, different UIDs |
+| 3 | Simultaneous join | Reset two nodes together | Two `ALLOCATED` lines with different addresses |
+| 4 | Lost response | Root: `TEST_DROP_FIRST_JOIN_RESPONSE 1` | Node: `JOIN_RESPONSE timeout, retransmitting JOIN_REQUEST (attempt 2/3, same seq=N)` |
+| 5 | Duplicate request | Same as 4 | Root: `DUPLICATE JOIN_REQUEST ... retransmit original response`, no second `ALLOCATED` |
+| 6 | No root | Nodes only | `No HEARTBEAT received, re-probing`, repeated |
+| 7 | Invalid packet | Node: `TEST_SEND_INVALID_PACKETS 1` | Root: `INVALID packet ignored: bad signature`, then `bad protocol version` |
+| 8 | Data forwarding | Same as 9 | Router: `FORWARD DATA (src=2:254)`. Root: `DATA RX from 2:254 ... via 1:1` |
+| 9 | New cluster | `TEST_CLUSTER_LIMIT 1` on all images. Power on A, then B, then C | A = `1:1`. Root: `PROBE not answered: cluster 1 is full`. A: `TX NETIDREQ` → `STATE REGISTERED -> ROUTER`. Root: `NETWORK 2 allocated` → `NETWORK 2 ACTIVE`. B: `CLUSTER HEAD of new network 2 as 2:254`. C: `REGISTERED as 2:1`; root logs `DATA RX from 2:1` |
 
 Other switches:
-- `TEST_DROP_FIRST_JOIN_ACK` (node) shows a lost acknowledgement (design
-  question 6).
-- `ADDRESS_POOL_LIMIT 1` with two nodes shows the pool-exhausted failure.
+- `TEST_CLUSTER_LIMIT N` limits each cluster head to N members (0 = normal,
+  253). The spec's Test 9 value is 2; 1 shows the same with three nodes.
+- `TEST_DROP_FIRST_JOIN_ACK` (node): lost acknowledgement (question 6).
+- `TEST_IGNORE_ROOT_HEARTBEAT` (node): forces a new cluster.
+- **Parent loss:** in the test 9 setup, power off A. B logs `PARENT LOST`
+  after about 15 s and probes again.
 
-**Packet captures.** Run `Host/nrf802154_serial_sniffer.py --channel 15` with
-a sniffer dongle and open the capture in Wireshark. The 23-byte payloads
-start with `4F 5A 01` ("OZ", version 1), and byte 3 is the message type.
+**Packet evidence.** No sniffer was available, so the serial log replaces
+Wireshark. Each TX/RX frame prints one line with all header fields, the state
+and the RSSI. `DUMP_RAW_FRAMES 1` also prints the raw bytes (starting
+`4F 5A 01`).
 
-## 11. Changes from the starting code
+**Changes from the starting code:** fixed roles were replaced by the join
+protocol; every node both sends (AF_PACKET socket) and receives (`net_context`
+callback, for RSSI); the short address is set at join time; the packet format
+was extended to 23 bytes.
 
-- **Fixed roles replaced** by the join protocol. Only the root's address is
-  fixed.
-- **Every node transmits and receives.**
-  - TX still uses the AF_PACKET / SOCK_DGRAM socket.
-  - RX still uses the `net_context` callback, which is needed for per-frame
-    RSSI.
-  - Zephyr also queues a copy of every received frame on the TX socket, so
-    the main loop drains and discards those copies. Left unread, they would
-    use up the RX buffer pool and reception would stop.
-- **Short address set at join time**, instead of being fixed per role at
-  compile time (section 3).
-- **Application packet format extended** to the 23-byte format in section 4.
+## 7. Design questions
 
-## 12. Design questions
+**1. Why does an unregistered node use a special address?** Every message
+needs a source. `255:254` can never be assigned, so a joiner can't clash with
+a real node and receivers can tell it isn't in the tree yet. Since all
+joiners share it, the UID tells them apart.
 
-**1. Why should an unregistered node use a special address?**
-- Every message needs a source address. A reserved value (`255:254`) that can
-  never be assigned means a joiner cannot collide with a real node.
-- Receivers can see at a glance that the sender is not part of the tree yet.
-  For example, they reject DATA from it, and relays know a response must be
-  delivered by UID rather than by address.
-- Because all joiners share the address, a second identifier (the UID) is
-  needed to tell them apart.
+**2. Why must the root prevent duplicate addresses?** Addresses route and
+identify traffic. Two nodes on one address would get each other's messages
+and mix their DATA, causing false missing/duplicate reports.
 
-**2. Why must the root prevent duplicate address allocation?**
-- Addresses are how traffic is routed and attributed. With two nodes on one
-  address, downward routes (JOIN_RESPONSE) could reach the wrong node.
-- The root's data statistics would mix two streams into one, producing false
-  "missing" and "duplicate" reports.
-- A node could also accept another node's join messages.
+**3. What if two nodes select the same parent?** A cluster head gives them
+different addresses, one at a time. A plain member serves only the first
+(it creates one cluster); the second times out and picks another parent.
 
-**3. What happens if two nodes select the same parent?**
-Nothing breaks. A parent can have any number of children:
-- It relays both nodes' JOIN_REQUESTs.
-- The root allocates them different addresses, one at a time.
-- The parent forwards each response down. Each joiner accepts only the one
-  carrying its own UID and sequence number.
+**4. How can RSSI improve parent selection?** Hop count alone may pick a
+parent at the edge of range. Among equal hops, the strongest RSSI means
+fewer losses. A long-term link-quality average would be better than one
+sample.
 
-The cost is that more traffic goes through that parent.
+**5. How should a node rejoin after losing its parent?** Drop its address,
+go back to UNREGISTERED, probe and join a new parent with a new sequence.
+The cluster head recognises the UID and returns the same address.
 
-**4. How can RSSI improve parent selection?**
-- Hop count alone can pick a parent at the edge of radio range, whose link
-  loses many packets.
-- Preferring the strongest RSSI among equal-hop candidates gives a more
-  reliable link, so fewer retransmissions and less lost data.
-- The parent measures RSSI on our PROBE, which reflects the direction our
-  DATA will travel (us → parent).
-- Better still would be the weaker of the two directions, or a link-quality
-  average over time, because one RSSI sample is noisy.
+**6. What if the join acknowledgment is lost?** The cluster head keeps the
+address pending and resends JOIN_RESPONSE, and the node re-acks. If every
+ACK is lost, the address is released, and the node's next DATA gets
+NOT_REGISTERED, so it rejoins.
 
-**5. How should a node rejoin after losing contact with its parent?**
-- It should drop its address and parent and return to UNREGISTERED. Then it
-  probes again, picks a new parent and sends a new JOIN_REQUEST with a new
-  sequence number.
-- The root recognises its UID and lets it keep its address, with the new
-  parent and hop count.
-- Its children should be told to rejoin as well, because their route went
-  through it.
-- This implementation already rejoins when the root sends NOT_REGISTERED. It
-  does not yet *detect* a lost parent (see question 9).
+**7. Probe replies, periodic heartbeats, or both?** Both, for different jobs.
+Nodes only answer probes for joining (no traffic when nobody joins, and
+replies carry RSSI). Each child exchanges a heartbeat with its parent every
+5 s for liveness.
 
-**6. What happens if the join acknowledgment is lost?**
-- The root keeps the address *pending* and resends JOIN_RESPONSE every 3 s.
-- The node, already REGISTERED, recognises the duplicate response (same
-  sequence and address) and resends its acknowledgement.
-- If all acknowledgements are lost, the root releases the address after 3
-  retries. The node's next DATA then triggers NOT_REGISTERED, and the node
-  rejoins. So the root never leaves a node using an address it has given
-  back.
+**8. How could the protocol support multiple network IDs?** Implemented
+(§5.4): the root hands out network IDs via NETIDREQ/NETIDRESP, and each new
+cluster head allocates its own `N:1`–`N:253`.
 
-**7. Should registered nodes respond to probes, transmit periodic
-heartbeats, or use both approaches?**
-This implementation **responds to probes only**:
-- No traffic is spent when nobody is joining.
-- The reply can carry the RSSI of the probe.
-- The joiner gets answers immediately instead of waiting for a heartbeat
-  period.
+**9. How can the tree detect a failed parent?** Parent checks every 5 s; 3
+missed answers means failed (§5.3). Acknowledging every DATA would be faster
+but doubles traffic.
 
-Periodic heartbeats have their own benefit: children can use them to detect
-a failed parent (question 9), and joiners can listen passively. A good
-design uses both: probe-response for joining, plus a slow periodic heartbeat
-(for example every 10 s) for liveness.
+**10. Security problems?** No authentication: anyone can pose as the root or a
+parent, flood JOIN_REQUESTs to use up addresses, or forge NOT_REGISTERED to
+kick nodes off. UIDs are short and in clear, and data is unencrypted. Fixes:
+802.15.4 security or message authentication, per-device credentials, and
+rate-limiting joins.
 
-**8. How could the protocol support multiple network IDs?**
-- A node that cannot reach a root, or a sub-root, sends NETIDREQ to obtain a
-  network ID. A network-ID authority (for example the first root) replies
-  with NETIDRESP carrying an unused ID.
-- Each network's root then allocates `<net>:1`–`<net>:253` as now.
-  HEARTBEATs carry the network ID, so joiners can prefer one network.
-- Routing between networks would use the network byte, much like an IP
-  prefix.
+## 8. Known limitations
 
-**9. How can the tree detect a failed parent?**
-- A child could expect a periodic heartbeat, or an acknowledgement of its
-  DATA, from its parent. After N missed intervals (for example 3) it declares
-  the parent failed and rejoins (question 5).
-- The root can also notice a node that has sent no DATA for N periods, mark
-  it inactive and release its address.
-- Without MAC-level ACKs (all frames are broadcast), that detection has to
-  live at the application layer.
-
-**10. What security problems exist in this joining protocol?**
-- **No authentication.** Any device can:
-  - pretend to be the root, or answer probes as a fake parent and attract
-    traffic (a sinkhole);
-  - flood JOIN_REQUESTs with made-up UIDs and use up the address pool (denial
-    of service);
-  - replay or forge JOIN_RESPONSE and NOT_REGISTERED messages to knock nodes
-    off the network.
-- **UIDs are only 16 bits and sent in clear**, so they can be copied.
-- **Data is unencrypted** and can be read or changed by any relay.
-
-Fixes include:
-- a network key with message authentication (IEEE 802.15.4 security, or an
-  application-layer MAC);
-- per-device credentials checked by the root before it allocates;
-- rate-limiting of join requests.
-
-## 13. Known limitations
-
-- **Failed parents are not detected** (design question 9). A node whose
-  parent dies keeps sending DATA that never arrives.
-- **Silent nodes are never removed.** The root does not release the address
-  of an active node that stops sending.
-- **Routes never expire.** They are only overwritten by newer traffic.
-- **No MAC-level ACKs or retries**, because all frames are broadcast. Loss is
-  handled only by the application timers.
-- **16-bit UIDs could in theory collide** between two boards. The full
-  64-bit device ID would remove this.
-- **No security** (design question 10).
+- Parent loss takes about 15 s to detect, and DATA in that time is lost.
+- Silent nodes and unused network IDs are never released.
+- Routes never expire, they are only overwritten.
+- No MAC ACKs (all frames are broadcast).
+- 16-bit UIDs could in theory collide.
+- A router serves only one new cluster.
+- A full cluster head ignores its own rejoining members, so they form a new
+  cluster instead.
